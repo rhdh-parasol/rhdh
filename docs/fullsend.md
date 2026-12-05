@@ -53,7 +53,7 @@ Fan-out uses GHA `max-parallel` plus concurrency `fullsend-cve-<base>`.
 
 1. Each matrix cell dispatches Fullsend `cve-bump` (`role: coder`).
 2. Pre-script loads the product alert artifact and checks out `chore/cve-bumps-<base>` from that base.
-3. The agent classifies / bumps the product lockfile (no default `yarn dedupe` on core) and writes `cve-result.json`. Sandbox sets `YARN_ENABLE_SCRIPTS=false`.
+3. The agent installs product deps once (`ensure-cve-product-deps.sh`), runs a **single** `run-cve-workspace-bump.sh` pass (no default `yarn dedupe` on core), and writes `cve-result.json`. Sandbox sets `YARN_ENABLE_SCRIPTS=false`. Harness timeout is 90 minutes.
 4. Post-script pushes with `--force-with-lease`. Labels `fullsend-cve`; **main** PRs also get `do-not-merge/hold` (fail closed if the hold label cannot be applied). Comments on the tracking issue.
 5. The schedule summary job posts selected / skipped bases to the same issue.
 

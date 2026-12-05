@@ -56,3 +56,10 @@ the **product root `yarn.lock`** only (`packages/*` + `plugins/*`; not
 extend Z-stream bases in `.fullsend/rhdh/cve-schedule.yaml`). There is no
 `workspaces/<name>/` fan-out. Do **not** run `yarn dedupe` as a side effect
 of CVE bumps on core. See `docs/fullsend.md`.
+
+For `cve-bump` specifically: run
+`.fullsend/rhdh/scripts/ensure-cve-product-deps.sh` **once**, then
+`.fullsend/rhdh/scripts/run-cve-workspace-bump.sh` **once**. If Bash
+backgrounds a long install/bump, wait for that process — never start a
+second bump, never `git reset` / delete `node_modules` to “retry clean”.
+Partial leftovers in `bump-result.json` are expected; format and commit.
