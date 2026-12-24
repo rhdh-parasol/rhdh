@@ -98,12 +98,7 @@ export function plan(rows: Run[], history: History) {
 export function prepare(folder: string, builds: Builds) {
   const target = join(folder, 'target');
   dump(join(target, 'evidence.json'), { builds });
-  for (const file of [
-    'artifacts.ts',
-    'inspectors.ts',
-    'archive.ts',
-    'trace.ts',
-  ]) {
+  for (const file of ['artifacts.ts', 'inspectors.ts']) {
     cpSync(join(import.meta.dirname, file), join(target, file));
   }
   // Keep runner dependencies and credentials outside the sandbox. Only the

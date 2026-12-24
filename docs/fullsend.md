@@ -149,14 +149,14 @@ lists one directory or searches one page of object metadata recursively.
 Both operations read names and sizes only. Content reads select exact files
 and byte ranges. A server may decompress a file and ignore the requested
 range. The helper then caches the bounded response and returns only the
-requested slice. The optional text, JUnit, timing, image and ZIP views operate
-on agent selections. ZIP browsing uses the directory and requested member
-ranges. Images stay in private temporary storage for the agent's Read tool.
+requested slice. The agent can inspect text, JUnit reports, timing data and
+images. Images stay in private temporary storage for the agent's Read tool.
 Source lookups read public RHDH files at a specified commit or branch tip.
 A branch tip may differ from the revision under test.
 
-The helper caches selections within the batch, limits individual reads to
-4 MiB, and budgets 48 MiB and 140 cached requests across the investigation.
+The helper caches selections within the batch. Individual ranges are limited
+to 4 MiB. A selected Playwright trace can use up to 24 MiB. The investigation
+shares a 48 MiB transfer budget and up to 140 cached requests.
 An unavailable or redacted artifact is a gap in the evidence. A diagnosis
 requires a build artifact citation for every affected F. Multiple causes
 may share an F. The runner checks the schema, coverage and citation IDs
@@ -168,27 +168,26 @@ Only reports and scheduled state are published as workflow artifacts.
 
 ### Inspect a Playwright trace
 
-Fullsend can inspect a trace when it helps distinguish possible causes.
-The helper accepts any archive path from a build listing, including hashed
-report attachments. `--view trace` reads the ZIP directory. Each query then
-selects one stream. Repeated queries reuse cached byte ranges. No browser or
-dependency installation is needed to read traces.
+The nightly harness uses the overlay's
+`ghcr.io/redhat-developer/rhdh-fullsend-code:0.57.1` image. Playwright 1.61.1
+and Chromium are preinstalled. The harness sets `PLAYWRIGHT_BROWSERS_PATH`
+to `/tmp/playwright-browsers` for DOM snapshots.
 
-| Member suffix | Views | Details |
-| --- | --- | --- |
-| `.trace` | `actions`, `errors`, `console` | Actions, durations, source lines, test and page errors, console and test output. Use `--call ID` on actions for the last 20 log messages. |
-| `.trace` | `snapshots`, `frames`, `attachments` | Use `--call ID` on snapshots for bounded DOM text. Select an individual image member with `--view image`. |
-| `.network` | `requests` | Method, path, timing, status and failure. Omits request and response bodies, headers, query strings and cookies. |
-| `.stacks` | `stacks` | Browser call IDs with file basenames and line numbers. |
+The agent can choose a ZIP from any build directory, including hashed
+attachments in Playwright reports. Listing artifacts retrieves names and
+sizes only. When the agent requests `--view trace`, the helper downloads the
+selected ZIP in full, caches it and calls `playwright trace open`. Each trace
+uses its own private working directory so identically named files from
+different builds stay separate. The agent runs the native CLI there to inspect
+actions, errors, requests, console messages, screenshots or DOM snapshots.
 
-Use `--failed` on actions, requests or console for a narrower selection.
-Each page has up to 25 rows. Use `--match`, `--tail` or `--skip` to explore.
-An incomplete action has no recorded completion. DOM excerpts resolve
-references to previous snapshots within the same frame. They cannot prove
-visibility or reproduce the rendered page. Trace streams are limited to
-4 MiB compressed and 24 MiB expanded. Missing, removed, unsupported and
-oversized streams leave gaps in the evidence. Check which stream the
-agent cited before drawing conclusions about a different browser context.
+A successful open returns a summary, the directory and a citation for the
+selected archive. The report records the trace file and size. The individual
+CLI commands are private to the investigation. Check the finding for the
+action or request that supports it. Unreadable or oversized archives and
+Prow removal notices cannot support a diagnosis. The transfer budget applies
+to the downloaded ZIP. Playwright extracts it locally. Run
+`playwright trace close` to release the extracted files.
 
 ### Local checks
 
@@ -222,16 +221,22 @@ node "$helper" read F1 build-log.txt --view timing --bytes 2000000
 node "$helper" source F1 e2e-tests/playwright.config.ts
 ```
 
-For a trace, substitute the archive path, member names and action ID
-from your own selections.
+For local trace inspection, use the same Playwright CLI on your PATH.
+Snapshots also require matching Chromium. Choose a path from the listing
+and substitute your action number for `2`. Use the returned directory only
+after a successful open.
 
 ```bash
-archive='path/from/listing.zip'
-node "$helper" read F1 "$archive" --view trace
-node "$helper" read F1 "$archive" --member test.trace --view errors
-node "$helper" read F1 "$archive" --member 0-trace.trace --view actions
-node "$helper" read F1 "$archive" --member 0-trace.trace --view snapshots --call call@6
-node "$helper" read F1 "$archive" --member 0-trace.network --view requests --failed
+node "$helper" find F1 --match .zip
+node "$helper" read F1 'path/from/listing.zip' --view trace
+cd '<content.directory>'
+playwright trace actions --errors-only
+playwright trace action 2
+playwright trace errors
+playwright trace requests --failed
+playwright trace console --errors-only
+playwright trace snapshot 2 --name before
+playwright trace close
 ```
 
 Use `--page` for the next metadata page and `--skip` for additional matches

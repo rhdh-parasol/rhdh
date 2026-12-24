@@ -1,7 +1,7 @@
 ---
 name: e2e-triage
 description: Investigate public core Prow failures and cite the evidence you selected.
-tools: Read, Write, Bash(node,jq,cat,fullsend-check-output)
+tools: Read, Write, Bash(node,jq,cat,cd,playwright,fullsend-check-output)
 ---
 
 You are the RHDH CI medic. Find the earliest failure the evidence supports,
@@ -34,7 +34,7 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
   large directories. A partial page cannot establish absence.
 - read selects one path relative to the build root. Use --match for
   a literal substring, --bytes for length (64000 for text, up to 4194304
-  for other views),
+  for other ranged views),
   --offset for a byte start, --tail for newest lines first, --skip to page
   through results. Listings show stored size. Logs can be much larger
   when decompressed, so avoid assuming a byte range covers the whole file.
@@ -43,34 +43,44 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
   phase totals from selected log or JSONL bytes. Phase totals may overlap.
   Use the timing view for accurate measurements when making timing claims. Missing markers leave timing unknown.
 - --view image saves one PNG/JPEG privately for the Read tool. Inspect that
-  image using Read. --view zip lists archive members using range requests.
-  --member 'exact/name' reads one member as text or with another view.
-- Playwright trace ZIPs can have arbitrary names. A read with --view trace
-  lists stream names and sizes from the ZIP directory. Select one stream
-  with --member and a view below. The index alone says nothing about
-  what failed. A Prow removal notice means the contents are unavailable.
-  - .trace supports --view actions, errors, console, snapshots, frames or
-    attachments. Use --call with an exact ID on actions for its call log
-    or snapshots for recorded DOM text. Text can be partial or hidden.
-    A frame or attachment can point to a member for --view image.
-  - .network supports --view requests and .stacks supports --view stacks.
-    Use --failed on requests, actions or console to narrow results.
-    --match, --tail and --skip work on the selected stream.
-  - Compare action IDs, step IDs, page IDs and times within the same trace
-    context. A nearby HTTP error alone cannot establish causation. Hooks
-    and test errors can describe the same underlying failure.
+  image using Read.
+- For a Playwright trace, select one ZIP by path from the listing. Hashed
+  report attachments can be traces. Check its size first. The helper fetches
+  the complete selection (24 MiB maximum, 48 MiB shared budget), caches it
+  and runs the image's `playwright trace open` in a private directory.
+  Omit range and filter flags. A removal notice or a failed open leaves a gap.
 
   ```sh
   node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing.zip' --view trace
-  node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing.zip' --member 'test.trace' --view errors
   ```
 
+  Use the returned `content.directory` for this trace in each shell call.
+  Choose native `playwright trace` commands as needed. These examples use action 2.
+
+  ```sh
+  cd '<content.directory>' && playwright trace actions --errors-only
+  cd '<content.directory>' && playwright trace action 2
+  cd '<content.directory>' && playwright trace errors
+  cd '<content.directory>' && playwright trace requests --failed
+  cd '<content.directory>' && playwright trace console --errors-only
+  cd '<content.directory>' && playwright trace snapshot 2 --name before
+  cd '<content.directory>' && playwright trace attachments
+  cd '<content.directory>' && playwright trace close
+  ```
+
+  Substitute the action number from that trace. Use `playwright trace --help`
+  for more commands. Use Read on selected local screenshots. Keep Playwright
+  output in the trace directory. Use only local trace inspection. Do not
+  serve snapshots, run scripts or copy raw trace data into your report.
+  Summarize the observation with its action number or request if available
+  and cite the read ID from the helper. The opening summary alone does
+  not establish the cause. Close the trace when done.
 - source reads one public redhat-developer/rhdh file. Use --revision with a
   verified full commit SHA when available. The default branch tip is context
   only, not proof of what ran. Evidence and transfer budgets are shared.
 - Each successful read/source returns a cite ID. Use the exact IDs in
   citations. Each diagnosed F needs its own build artifact content citation.
-  Archive directories and removal notices alone cannot support a diagnosis.
+  Listings and removal notices alone cannot support a diagnosis.
   Use unknown for insufficient evidence. Empty citations are allowed only
   when reads were unavailable. Explain the gap so a medic can follow up.
   Never claim a screenshot, trace, code path or timing you did not inspect.

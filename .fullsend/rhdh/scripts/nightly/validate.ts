@@ -4,10 +4,15 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import { limit } from './archive.ts';
-import { receiptId, relative, views, type Receipt } from './artifacts.ts';
+import {
+  limit,
+  traceLimit,
+  receiptId,
+  relative,
+  views,
+  type Receipt,
+} from './artifacts.ts';
 import { sensitive } from './inspectors.ts';
-import { streams } from './trace.ts';
 import type { Builds } from './prow.ts';
 
 export type Finding = {
@@ -39,7 +44,7 @@ export function readIndex(log: string, builds: Builds): Reads {
     const { id, ...item } = JSON.parse(line) as Receipt & { id: string };
     if (!Object.hasOwn(builds, item.case) || id !== receiptId(item))
       throw Error('Invalid read ID');
-    const { ref, bytes, view, member } = item;
+    const { ref, bytes, view } = item;
     if (
       typeof ref !== 'string' ||
       (ref && ref !== builds[item.case].branch && !/^[0-9a-f]{40}$/.test(ref))
@@ -49,21 +54,13 @@ export function readIndex(log: string, builds: Builds): Reads {
       !views.includes(view) ||
       !Number.isSafeInteger(bytes) ||
       bytes < 0 ||
-      bytes > 2 * limit
+      bytes > (view === 'trace' ? traceLimit : limit) ||
+      (view === 'trace' && (ref || item.offset !== 0 || bytes === 0))
     )
       throw Error('Invalid read metadata');
     let name = relative(item.path).split('/').at(-1)!;
     if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(name) || sensitive.test(name))
       name = 'artifact';
-    if (member) {
-      const leaf = relative(member).split('/').at(-1)!;
-      if (
-        streams.includes(view) &&
-        /^[a-zA-Z0-9_.-]{1,80}$/.test(leaf) &&
-        !sensitive.test(leaf)
-      )
-        name += ' / ' + leaf;
-    }
     index[id] = {
       case: item.case,
       name,
@@ -93,11 +90,7 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       if (!Object.hasOwn(reads, id))
         throw Error('Agent referenced a read outside this run');
       const item = reads[id];
-      if (
-        !item.source_ref &&
-        !item.removed &&
-        !['trace', 'zip'].includes(item.view)
-      )
+      if (!item.source_ref && !item.removed && item.bytes > 0)
         inspected.add(item.case);
     }
     for (const key of finding.observations) {

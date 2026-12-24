@@ -23,7 +23,7 @@ import {
 } from './prow.ts';
 import { plan, checkpoint, replay, report } from './triage.ts';
 import { readIndex, validate, type Finding, type Reads } from './validate.ts';
-import { receiptId } from './artifacts.ts';
+import { receiptId, traceLimit } from './artifacts.ts';
 import { lookup, summary } from './related.ts';
 
 const job = prefix + 'main-e2e-ocp-helm-nightly',
@@ -267,11 +267,11 @@ test('schema, missing coverage, unknown reads and sensitive text are rejected', 
     );
   }
 });
-test('archive listings, removed artifacts and source alone cannot support a diagnosis', () => {
+test('empty reads, removed traces and source alone cannot support a diagnosis', () => {
   const id = finding.citations[0];
   for (const change of [
-    { view: 'trace' },
-    { view: 'zip' },
+    { bytes: 0 },
+    { view: 'trace', removed: true },
     { removed: true },
     { source_ref: 'main' },
   ]) {
@@ -283,6 +283,38 @@ test('archive listings, removed artifacts and source alone cannot support a diag
       /artifact evidence/,
     );
   }
+});
+test('a complete trace can support a finding, partial and oversized receipts fail', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'trace-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const log = join(root, 'reads.jsonl');
+  const receipt = {
+    case: 'F1',
+    path: 'report/data/test.zip',
+    ref: '',
+    view: 'trace',
+    bytes: traceLimit,
+    offset: 0,
+  };
+  const verify = (record: typeof receipt) => {
+    const id = receiptId(record);
+    writeFileSync(log, JSON.stringify({ id, ...record }));
+    const index = readIndex(log, builds);
+    return validate(
+      { findings: [{ ...finding, citations: [id] }] },
+      builds,
+      index,
+    );
+  };
+  assert.equal(verify(receipt).length, 1);
+  for (const change of [
+    { bytes: traceLimit + 1 },
+    { bytes: 0 },
+    { offset: 1 },
+    { ref: 'main' },
+    { view: 'zip' },
+  ])
+    assert.throws(() => verify({ ...receipt, ...change }), /read metadata/);
 });
 test('invalid read ID is rejected', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'medic-'));
@@ -403,7 +435,6 @@ test('run native CLI, sandbox helper, executable validator and newest iteration 
     ref: '',
     view: 'text',
     bytes: 123,
-    member: '',
     offset: 0,
   };
   const id = receiptId(receipt);

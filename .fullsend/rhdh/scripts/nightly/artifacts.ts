@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -13,36 +14,25 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Archive, limit } from './archive.ts';
 import { ansi, clean, failedTests, progress, timeline } from './inspectors.ts';
-import {
-  expandedLimit,
-  inspectTrace,
-  streams,
-  traceIndex,
-  validateFilters,
-  type Filters,
-} from './trace.ts';
 
 const store = 'https://storage.googleapis.com',
   bucket = 'test-platform-results-public';
 const source = 'https://raw.githubusercontent.com/redhat-developer/rhdh';
 const budget = 48 * 1024 * 1024;
+export const limit = 4 * 1024 * 1024;
+export const traceLimit = 24 * 1024 * 1024;
 const privatePath =
   /(?:^|\/)(?:secrets?|kubeconfig|audit-logs?|credentials|private[-_]key)(?:[./_-]|$)|[.](?:pem|key|p12)$/i;
 export const removed =
   'This file contained potentially sensitive information and has been removed.';
 const notice = 'Public file removed by Prow. No contents available.';
-export const views = [
-  'text',
-  'image',
-  'zip',
-  'junit',
-  'timing',
-  'trace',
-  ...streams,
-];
-export type Selection = Filters & {
+export const views = ['text', 'image', 'junit', 'timing', 'trace'];
+export type Selection = {
+  view: string;
+  match: string;
+  skip: number;
+  tail: boolean;
   path: string;
   action: string;
   revision: string;
@@ -55,7 +45,6 @@ export type Receipt = {
   ref: string;
   view: string;
   bytes: number;
-  member: string;
   offset: number;
   removed?: boolean;
   selection?: string;
@@ -109,7 +98,7 @@ export function download(url: string, cap: number, span?: Span) {
         ? String(span.start)
         : span.start + '-' + (span.start + span.length - 1),
     );
-  const result = execFileSync('curl', [...args, url], {
+  const result = childProcess.execFileSync('curl', [...args, url], {
     maxBuffer: cap + 3,
     timeout: 60000,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -149,20 +138,25 @@ export class Browser {
     for (const dir of [cache, output])
       mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  cached(url: string) {
+    return join(this.cache, digest(url + '#whole'));
+  }
   request(url: string, cap: number, span?: Span) {
     // GCS can ignore Range when decompressing an object. Only HTTP 206
     // has already been sliced. Retain a bounded 200 for subsequent ranges.
-    const whole = join(this.cache, digest(url + '#whole'));
+    const whole = this.cached(url);
     if (existsSync(whole)) return portion(readFileSync(whole), span);
     const part = join(this.cache, digest(url + '#' + JSON.stringify(span)));
     if (existsSync(part)) return readFileSync(part);
-    const files = readdirSync(this.cache);
+    const files = readdirSync(this.cache, { withFileTypes: true }).filter(
+      (entry) => entry.isFile(),
+    );
     const available =
       budget -
-      files.reduce((n, f) => n + statSync(join(this.cache, f)).size, 0);
-    if (files.length >= 140 || available < cap)
+      files.reduce((n, f) => n + statSync(join(this.cache, f.name)).size, 0);
+    if (files.length >= 140 || available <= 0 || (span && available < cap))
       throw Error('Investigation transfer budget exhausted');
-    const max = span ? Math.min(available, limit) : cap;
+    const max = Math.min(available, span ? limit : cap);
     const { data, partial } = this.fetch(url, max, span);
     if (data.length > max || (partial && (!span || data.length > cap)))
       throw Error('Invalid range response');
@@ -217,11 +211,9 @@ export class Browser {
     };
   }
   open(args: Selection) {
-    const { view, member, action, bytes, offset, tail } = args;
+    const { view, action, bytes, offset, tail } = args;
     const path = relative(args.path);
-    if (member) relative(member);
-    if (privatePath.test(path) || privatePath.test(member))
-      throw Error('Sensitive object excluded');
+    if (privatePath.test(path)) throw Error('Sensitive object excluded');
     if (
       !views.includes(view) ||
       ![bytes, offset, args.skip].every(Number.isSafeInteger) ||
@@ -231,84 +223,72 @@ export class Browser {
       args.skip < 0
     )
       throw Error('Invalid view or range');
-    validateFilters(args);
+    if (
+      view === 'trace' &&
+      (action !== 'read' || offset || tail || args.match || args.skip)
+    )
+      throw Error('Select one complete trace from the build');
     const ref = action === 'source' ? args.revision || this.build.branch : '';
     if (args.revision && !/^[a-f0-9]{40}$/.test(args.revision))
       throw Error('Use a full commit SHA');
     const url = ref
       ? source + '/' + encodeURIComponent(ref) + '/' + encode(path)
       : store + '/' + bucket + '/' + encode(this.root + path);
-    let content: unknown, n: number;
-    if (view === 'zip' || view === 'trace' || member) {
-      if (action !== 'read' || (member && (view === 'zip' || view === 'trace')))
-        throw Error('Use an archive view or a member view on a build artifact');
-      const meta =
-        store +
-        '/storage/v1/b/' +
-        bucket +
-        '/o/' +
-        encodeURIComponent(this.root + path) +
-        '?fields=size';
-      const size = Number(JSON.parse(this.request(meta, 1024).toString()).size);
-      const archive = new Archive(size, (start, length) =>
-        this.request(url, length, { start, length }),
-      );
-      content =
-        size <= 100 && archive.read(0, size).toString().trim() === removed
-          ? notice
-          : this.archive(archive, args);
-      n = archive.transferred;
-    } else {
-      const data = this.request(url, bytes, {
-        start: tail ? -bytes : offset,
-        length: bytes,
-      });
-      content = this.render(data, args);
-      n = data.length;
-    }
+    const data =
+      view === 'trace'
+        ? this.request(url, traceLimit)
+        : this.request(url, bytes, {
+            start: tail ? -bytes : offset,
+            length: bytes,
+          });
+    const content =
+      data.length <= 100 && data.toString().trim() === removed
+        ? notice
+        : view === 'trace'
+          ? this.openTrace(url)
+          : this.render(data, args);
     const record: Receipt = {
       case: this.id,
       path,
       ref,
       view,
-      bytes: n,
-      member,
+      bytes: data.length,
       offset: tail ? -bytes : offset,
     };
     if (content === notice) record.removed = true;
-    if (args.match || args.skip || args.call || args.failed || (tail && member))
-      record.selection = digest(
-        JSON.stringify([args.match, args.skip, tail, args.call, args.failed]),
-      );
+    if (args.match || args.skip)
+      record.selection = digest(JSON.stringify([args.match, args.skip]));
     const cite = receiptId(record);
     appendFileSync(
       join(this.output, 'reads.jsonl'),
       JSON.stringify({ id: cite, ...record }) + '\n',
     );
-    return { cite, bytes: n, content };
+    return { cite, bytes: data.length, content };
   }
-  archive(archive: Archive, args: Selection) {
-    const entries = archive.list();
-    if (args.view === 'trace') return traceIndex(entries, args);
-    if (args.view === 'zip') {
-      const names = entries.filter((e) =>
-        e.name.toLowerCase().includes(args.match.toLowerCase()),
-      );
-      return {
-        matches: names.length,
-        members: names
-          .slice(args.skip, args.skip + 80)
-          .map(({ name, bytes }) => ({ name, bytes })),
-      };
-    }
-    const files = entries.filter((e) => e.name === args.member);
-    if (files.length !== 1) throw Error('Missing or ambiguous archive member');
-    const isTrace = streams.includes(args.view);
-    const data = archive.open(files[0], isTrace ? expandedLimit : limit);
-    return isTrace ? inspectTrace(data, args) : this.render(data, args);
+  openTrace(url: string) {
+    // Playwright scopes its state to the working directory and requires a
+    // .zip suffix. Give each selection its own directory and reuse the bytes.
+    const directory = join(this.cache, digest(url + '#playwright'));
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const file = join(directory, 'trace.zip');
+    if (!existsSync(file)) linkSync(this.cached(url), file);
+    const summary = childProcess.execFileSync(
+      'playwright',
+      ['trace', 'open', 'trace.zip'],
+      {
+        cwd: directory,
+        encoding: 'utf8',
+        timeout: 30000,
+        maxBuffer: 64000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    return {
+      directory,
+      summary: summary.split('\n').map(clean).filter(Boolean),
+    };
   }
   render(data: Buffer, args: Selection) {
-    if (data.length <= 100 && data.toString().trim() === removed) return notice;
     if (args.view === 'image') {
       const ext =
         data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
@@ -361,9 +341,6 @@ export function main(argv = process.argv.slice(2)) {
       offset: { type: 'string' },
       tail: { type: 'boolean', default: false },
       view: { type: 'string', default: 'text' },
-      call: { type: 'string', default: '' },
-      failed: { type: 'boolean', default: false },
-      member: { type: 'string', default: '' },
       revision: { type: 'string', default: '' },
     },
   });
@@ -382,6 +359,7 @@ export function main(argv = process.argv.slice(2)) {
     page > 100 ||
     !Number.isSafeInteger(skip) ||
     skip < 0 ||
+    (v.view === 'trace' && (v.bytes !== undefined || v.offset !== undefined)) ||
     (v.tail && v.offset !== undefined)
   )
     throw Error('Invalid selection');
@@ -413,11 +391,11 @@ if (import.meta.main) {
     // Do not print exceptions containing untrusted file contents, paths or URLs.
     const reason =
       error instanceof Error &&
-      /^(Select an exact |--call applies |--failed applies |Investigation transfer |Invalid selection$|Sensitive object |Unsupported, encrypted |Missing or ambiguous )/.test(
+      /^(Select one complete trace |Investigation transfer |Invalid selection$|Sensitive object )/.test(
         error.message,
       )
         ? error.message
-        : 'Check the exact path, view, member and range. The transfer cap is 4 MiB.';
+        : 'Check the path, view, range and available evidence. Maximum 4 MiB per range or 24 MiB per complete Playwright trace.';
     console.error('Cannot complete this selection. ' + reason);
     process.exitCode = 1;
   }
