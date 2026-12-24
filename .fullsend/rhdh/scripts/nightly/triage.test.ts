@@ -1,0 +1,426 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  activeJobs,
+  collect,
+  discover,
+  parseJobs,
+  parseUrl,
+  prefix,
+  prow,
+  type Run,
+} from './prow.ts';
+import { plan, checkpoint, replay, report } from './triage.ts';
+import { readIndex, validate, type Finding, type Reads } from './validate.ts';
+import { receiptId } from './artifacts.ts';
+import { lookup, summary } from './related.ts';
+
+const job = prefix + 'main-e2e-ocp-helm-nightly',
+  build = '2135949171880890368',
+  key = job + '/' + build;
+const row: Run = { key, status: 'FAILURE', start: 100 };
+const finding: Finding = {
+  category: 'timeout',
+  confidence: 'medium',
+  observations: ['F1'],
+  citations: ['F1-111111111111'],
+  cause: 'The showcase-runtime run exceeded the step deadline',
+  evidence: 'Step termination appeared after the project started',
+  next_check: 'Compare cycle counts with the previous green run',
+};
+const reads: Reads = {
+  'F1-111111111111': {
+    case: 'F1',
+    source_ref: '',
+    name: 'selected.log',
+    bytes: 400,
+    view: 'text',
+  },
+};
+const builds = plan([row], {});
+const definitions = (name = job, branch = 'main') => ({
+  name,
+  cron: '0 3 * * *',
+  extra_refs: [{ org: 'redhat-developer', repo: 'rhdh', base_ref: branch }],
+});
+const testBatch = {
+  history: {},
+  rows: [row],
+  builds,
+  job_count: 1,
+  offline: false,
+  related_prs: false,
+};
+
+test('new releases and removed jobs follow one directory snapshot', async () => {
+  const release = prefix + 'release-9.12-e2e-new-suite-nightly';
+  const periodics = [definitions(), definitions(release, 'release-9.12')];
+  const sha = 'a'.repeat(40);
+  const read = async (path: string) => {
+    if (path.startsWith('contents/'))
+      return [
+        { type: 'file', name: 'new-periodics.yaml', sha },
+        { type: 'file', name: 'other-presubmits.yaml', sha: 'bad' },
+      ];
+    assert.equal(path, 'git/blobs/' + sha);
+    return {
+      content: Buffer.from(JSON.stringify({ periodics })).toString('base64'),
+      sha,
+      encoding: 'base64',
+    };
+  };
+  assert.deepEqual(await activeJobs('all', read), [job, release]);
+  assert.deepEqual(await activeJobs('release-9.12', read), [release]);
+  periodics.shift();
+  assert.deepEqual(await activeJobs('all', read), [release]);
+  await assert.rejects(activeJobs('main', read));
+});
+test('YAML inventory parses scheduled jobs', () => {
+  assert.deepEqual(
+    parseJobs(
+      'periodics:\n- name: ' +
+        job +
+        '\n  interval: 1h\n  extra_refs:\n  - {org: redhat-developer, repo: rhdh, base_ref: main}',
+    ),
+    [job],
+  );
+});
+test('ignore foreign, disabled, unscheduled and mismatched jobs', () => {
+  const periodics = [
+    definitions(),
+    definitions(job, 'release-2.3'),
+    definitions(job.replace('-e2e-', '-cleanup-')),
+    { ...definitions(), cron: '' },
+    { ...definitions(), disabled: true },
+    {
+      ...definitions(),
+      extra_refs: [{ ...definitions().extra_refs[0], repo: 'other' }],
+    },
+  ];
+  assert.deepEqual(parseJobs(JSON.stringify({ periodics })), [job]);
+});
+test('empty, partial and invalid snapshots fail closed', async () => {
+  for (const files of [
+    [],
+    Array(1000).fill({}),
+    [{ type: 'file', name: 'jobs-periodics.yml', sha: 'x' }],
+  ]) {
+    await assert.rejects(activeJobs('all', async () => files));
+  }
+});
+test('manual URL must be a live RHDH job', async () => {
+  assert.deepEqual(parseUrl(prow + key), {
+    job,
+    id: build,
+    key,
+    branch: 'main',
+  });
+  await assert.rejects(collect([], prow + key, {}, 0));
+  for (const url of [
+    'https://example.org/' + key,
+    prow + key + '/bad',
+    prow + key + '?x',
+    prow + key.replace('rhdh-', 'rhdh-plugin-export-overlays-'),
+  ])
+    assert.throws(() => parseUrl(url));
+});
+test('fresh job with no builds', async () => {
+  assert.deepEqual(await collect([job], '', {}, 90, async () => ({})), [
+    { key: job, status: 'NO_BUILDS' },
+  ]);
+});
+test('pagination preserves adjacent 19-digit IDs and reads only metadata', async () => {
+  const root = 'logs/' + job + '/';
+  const ids = Array.from({ length: 5 }, (_, i) =>
+    String(BigInt(build) - BigInt(i)),
+  );
+  const paths = ids.map((i) => root + i + '/');
+  const calls: string[] = [];
+  const replies = [
+    { prefixes: paths.slice(0, 3), nextPageToken: 'next' },
+    { prefixes: paths.slice(3) },
+    { timestamp: 120 },
+    {},
+    { timestamp: 110 },
+    { passed: false },
+    { timestamp: 100 },
+    { result: 'SUCCESS' },
+    { timestamp: 50 },
+  ];
+  const rows = await Array.fromAsync(
+    discover(job, undefined, 90, new Set([job + '/' + ids[1]]), async (url) => {
+      calls.push(url);
+      return replies.shift();
+    }),
+  );
+  assert.deepEqual(
+    rows.map((r) => r.status),
+    ['PENDING', 'FAILURE', 'SUCCESS'],
+  );
+  assert.equal(rows[1].key, job + '/' + ids[2]);
+  assert.match(calls[1], /pageToken=next/);
+  assert(
+    calls.slice(2).every((url) => /\/(started|finished)\.json$/.test(url)),
+  );
+});
+test('listing errors remain visible', async () => {
+  const rows = await collect([job], '', {}, 90, async () => {
+    throw Error();
+  });
+  assert.equal(rows[0].status, 'DISCOVERY_ERROR');
+});
+test('retry pending discovery but skip completed jobs', async () => {
+  const responses = [
+    { prefixes: ['logs/' + key + '/'] },
+    { timestamp: 110 },
+    { result: 'SUCCESS' },
+  ];
+  const read = async () => responses.shift();
+  assert.deepEqual(await collect([job], '', { [key]: row }, 0, read), []);
+  responses.unshift({ prefixes: ['logs/' + key + '/'] });
+  assert.equal(
+    (
+      await collect([job], '', { [key]: { ...row, status: 'RETRY' } }, 0, read)
+    )[0].status,
+    'SUCCESS',
+  );
+});
+test('plan has no artifact choices and uses latest earlier green build', () => {
+  const earlier = {
+    ...row,
+    key: job + '/' + (BigInt(build) - 1n),
+    status: 'SUCCESS',
+    start: 80,
+  };
+  const later = {
+    ...earlier,
+    key: job + '/' + (BigInt(build) + 1n),
+    start: 120,
+  };
+  const plans = plan([row, earlier, later], {});
+  assert.equal(plans.G1.key, earlier.key);
+  assert.equal(plans.F1.last_green, 'G1');
+  assert.deepEqual(Object.keys(plans.F1).sort(), [
+    'branch',
+    'end',
+    'key',
+    'last_green',
+    'start',
+    'status',
+  ]);
+});
+test('retry counts rotate the six-build queue', () => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({
+    ...row,
+    key: job + '/' + (BigInt(build) + BigInt(i)),
+    start: i,
+  }));
+  const planned = plan(
+    rows,
+    Object.fromEntries(
+      rows.slice(0, 6).map((r) => [r.key, { ...r, attempts: 1 }]),
+    ),
+  );
+  assert.equal(planned.F1.key, rows[6].key);
+  assert.equal(rows[5].status, 'QUEUED');
+});
+test('supports multiple causes and requires a read from each cited failure', () => {
+  const both = { ...builds, F2: builds.F1 };
+  const id = 'F2-222222222222';
+  const index = { ...reads, [id]: { ...Object.values(reads)[0], case: 'F2' } };
+  const combined = {
+    ...finding,
+    observations: ['F1', 'F2'],
+    citations: Object.keys(index),
+  };
+  validate({ findings: [combined, finding] }, both, index);
+  assert.throws(() =>
+    validate(
+      { findings: [{ ...combined, citations: finding.citations }] },
+      both,
+      index,
+    ),
+  );
+});
+test('schema, missing coverage, unknown reads and sensitive text are rejected', () => {
+  for (const change of [
+    { observations: ['F9'] },
+    { citations: [] },
+    { citations: ['F1-333333333333'] },
+    { category: 'skip' },
+    { cause: 'password=unsafe' },
+    { extra: true },
+  ]) {
+    assert.throws(() =>
+      validate({ findings: [{ ...finding, ...change }] }, builds, reads),
+    );
+  }
+});
+test('archive listings, removed artifacts and source alone cannot support a diagnosis', () => {
+  const id = finding.citations[0];
+  for (const change of [
+    { view: 'trace' },
+    { view: 'zip' },
+    { removed: true },
+    { source_ref: 'main' },
+  ]) {
+    assert.throws(
+      () =>
+        validate({ findings: [finding] }, builds, {
+          [id]: { ...reads[id], ...change },
+        }),
+      /artifact evidence/,
+    );
+  }
+});
+test('invalid read ID is rejected', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'medic-'));
+  t.after(() => rmSync(root, { recursive: true }));
+  const log = join(root, 'reads.jsonl');
+  writeFileSync(
+    log,
+    JSON.stringify({ id: finding.citations[0], case: 'F1', path: 'other' }),
+  );
+  assert.throws(() => readIndex(log, builds));
+});
+test('unvalidated or unread failures remain retryable', () => {
+  assert.equal(checkpoint(testBatch, [])[key].attempts, 1);
+  assert.equal(
+    checkpoint(testBatch, [{ ...finding, category: 'unknown', citations: [] }])[
+      key
+    ].status,
+    'RETRY',
+  );
+  assert.equal(checkpoint(testBatch, [finding])[key].status, 'FAILURE');
+  assert.match(report(testBatch, [finding], reads, null), /selected\.log/);
+});
+test('same-branch exact references only, without PR text', async () => {
+  const pull = {
+    base: { ref: 'main' },
+    title: 'untrusted',
+    body: 'showcase-runtime',
+    number: 1,
+  };
+  const result = await lookup(
+    builds,
+    [finding],
+    [
+      pull,
+      { ...pull, number: 2, base: { ref: 'release-9.1' } },
+      { ...pull, number: 3, body: 'showcase-runtime-next' },
+      { ...pull, number: 4, body: prow + key },
+    ],
+  );
+  assert.deepEqual(
+    result.matches.map((m) => m.pr),
+    [1, 4],
+  );
+  assert.doesNotMatch(JSON.stringify(result), /untrusted/);
+});
+test('incomplete lookup is visible', async () => {
+  const result = await lookup(
+    builds,
+    [finding],
+    [{ number: 0, body: null, title: '', base: { ref: 'main' } }],
+  );
+  assert.match(summary(result).join(' '), /incomplete/);
+});
+test('offline CSV replay deduplicates rows and handles quoted commas', () => {
+  const entry = '\n"one, two",' + prow + key + ',2026-12-24T00:00:00Z,FAILURE';
+  assert.equal(
+    replay('title,prow_url,start_utc,prow' + entry + entry).length,
+    1,
+  );
+});
+test('run native CLI, sandbox helper, executable validator and newest iteration end to end', (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'nightly-'));
+  t.after(() => rmSync(cwd, { recursive: true }));
+  const cli = join(import.meta.dirname, 'triage.ts');
+  writeFileSync(
+    join(cwd, 'runs.csv'),
+    'prow_url,start_utc,prow\n' +
+      prow +
+      key +
+      ',2026-12-24T00:00:00Z,FAILURE\n',
+  );
+  const env = {
+    ...process.env,
+    GITHUB_OUTPUT: join(cwd, 'outputs'),
+    TARGET_REPO_DIR: join(cwd, 'nightly/target'),
+  };
+  const opts = { cwd, env, stdio: 'pipe' as const };
+  execFileSync(
+    process.execPath,
+    [cli, 'collect', '--replay', 'runs.csv'],
+    opts,
+  );
+  assert(!existsSync(join(cwd, 'nightly/state.json')));
+  const file = join(cwd, 'nightly/batch.json');
+  const batch = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(batch.rows.length, 1);
+  writeFileSync(file, JSON.stringify(testBatch));
+  const target = env.TARGET_REPO_DIR;
+  writeFileSync(join(target, 'evidence.json'), JSON.stringify({ builds }));
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      "import {failedTests} from './nightly/target/inspectors.ts'; failedTests('<testsuite/>')",
+    ],
+    opts,
+  );
+  const iteration = join(cwd, 'output/iteration-10');
+  const output = join(iteration, 'output');
+  mkdirSync(output, { recursive: true });
+  const old = join(cwd, 'output/iteration-9/output');
+  mkdirSync(old, { recursive: true });
+  writeFileSync(join(old, 'agent-result.json'), '{}');
+  const receipt = {
+    case: 'F1',
+    path: 'build.log',
+    ref: '',
+    view: 'text',
+    bytes: 123,
+    member: '',
+    offset: 0,
+  };
+  const id = receiptId(receipt);
+  writeFileSync(
+    join(output, 'reads.jsonl'),
+    JSON.stringify({ id, ...receipt }),
+  );
+  const validateFile = () =>
+    execFileSync(join(import.meta.dirname, 'validate.ts'), [], {
+      ...opts,
+      cwd: iteration,
+    });
+  writeFileSync(join(output, 'agent-result.json'), '{}');
+  assert.throws(validateFile);
+  writeFileSync(
+    join(output, 'agent-result.json'),
+    JSON.stringify({ findings: [{ ...finding, citations: [id] }] }),
+  );
+  validateFile();
+  execFileSync(process.execPath, [cli, 'finish'], opts);
+  assert.match(
+    readFileSync(join(cwd, 'nightly/summary.md'), 'utf8'),
+    /build\.log/,
+  );
+  assert.equal(
+    JSON.parse(readFileSync(join(cwd, 'nightly/state.json'), 'utf8'))[key]
+      .status,
+    'FAILURE',
+  );
+});

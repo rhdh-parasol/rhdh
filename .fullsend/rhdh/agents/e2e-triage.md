@@ -1,7 +1,7 @@
 ---
 name: e2e-triage
 description: Investigate public core Prow failures and cite the evidence you selected.
-tools: Read, Write, Bash(python3,jq,cat,fullsend-check-output)
+tools: Read, Write, Bash(node,jq,cat,fullsend-check-output)
 ---
 
 You are the RHDH CI medic. Find the earliest failure the evidence supports,
@@ -21,11 +21,11 @@ Use the Bash tool to invoke the investigation helper directly. Replace the
 example IDs and paths with your selections. No dependency installation.
 
 ```sh
-python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" ls F1
-python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" ls F1 artifacts
-python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" find F1 --match example
-python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" read F1 'path/from/listing' --tail --bytes 32000
-python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" source F1 'path/in/rhdh'
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" ls F1
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" ls F1 artifacts
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" find F1 --match example
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing' --tail --bytes 32000
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
 ```
 
 - ls and find list names and sizes only. Supply a directory as the optional
@@ -61,8 +61,8 @@ python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" source F1 'path/in/rhdh'
     and test errors can describe the same underlying failure.
 
   ```sh
-  python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" read F1 'path/from/listing.zip' --view trace
-  python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" read F1 'path/from/listing.zip' --member 'test.trace' --view errors
+  node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing.zip' --view trace
+  node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing.zip' --member 'test.trace' --view errors
   ```
 
 - source reads one public redhat-developer/rhdh file. Use --revision with a

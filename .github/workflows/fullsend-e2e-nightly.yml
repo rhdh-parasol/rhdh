@@ -45,9 +45,12 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - run: |
-          python3 -m pip install 'jsonschema==4.26.0' 'PyYAML==6.0.3'
-          python3 -m unittest discover -s "$NIGHTLY" -v
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
+      - run: node --test "$NIGHTLY"/*.test.ts
 
   triage:
     needs: test
@@ -71,23 +74,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install inventory parser and report validator
-        run: python3 -m pip install 'jsonschema==4.26.0' 'PyYAML==6.0.3'
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
 
       - name: Restore most recent scheduled checkpoint
         if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ids=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow fullsend-e2e-nightly.yml \
-            --event schedule --branch main --status completed --limit 5 --json databaseId --jq '.[].databaseId')
-          for id in $ids; do
-            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name nightly-state --dir nightly; then
-              exit 0
-            fi
-          done
-          echo "::notice::No recent checkpoint. Replaying the last 72 hours."
+        run: node "$NIGHTLY/triage.ts" restore
 
       - name: Discover active jobs and collect build metadata
         id: collect
@@ -95,12 +92,11 @@ jobs:
           SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'all' }}
           INVENTORY_TOKEN: ${{ github.token }}
           PROW_URL: ${{ inputs.prow_url }}
-        run: python3 "$NIGHTLY/triage.py" collect --related-prs --scope "$SCOPE" --url "$PROW_URL" --folder nightly
+        run: node "$NIGHTLY/triage.ts" collect --related-prs --scope "$SCOPE" --url "$PROW_URL"
 
       - name: Restrict this run's artifacts to the validated report
         if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
-        run: |
-          printf '\nartifacts:\n    content: none\n' >> .fullsend/config.yaml
+        run: node "$NIGHTLY/triage.ts" configure
 
       - name: Investigate selected builds with Fullsend
         id: diagnose
@@ -123,11 +119,11 @@ jobs:
         if: steps.diagnose.outcome == 'success'
         env:
           PULL_LOOKUP_TOKEN: ${{ github.token }}
-        run: python3 "$NIGHTLY/triage.py" finish --folder nightly --output output
+        run: node "$NIGHTLY/triage.ts" finish
 
       - name: Write CI medic summary
         if: always() && steps.collect.outcome == 'success'
-        run: cat nightly/summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: node "$NIGHTLY/triage.ts" summary
 
       - name: Save report
         if: always() && steps.collect.outcome == 'success'
@@ -151,4 +147,6 @@ jobs:
 
       - name: Flag partial discovery or missing evidence
         if: steps.collect.outputs.errors != '0'
-        run: exit 1
+        env:
+          DISCOVERY_ERRORS: ${{ steps.collect.outputs.errors }}
+        run: node "$NIGHTLY/triage.ts" check

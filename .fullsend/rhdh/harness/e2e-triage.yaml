@@ -12,7 +12,7 @@ security:
 timeout_minutes: 20
 validation_loop:
   schema: rhdh/schemas/e2e-triage.schema.json
-  script: rhdh/scripts/nightly/validate.sh
+  script: rhdh/scripts/nightly/validate.ts
   max_iterations: 2
   feedback_mode: append
 host_files:

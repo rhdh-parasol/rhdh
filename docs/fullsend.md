@@ -144,7 +144,7 @@ even when an earlier failure looks similar.
 
 The agent chooses which evidence to examine, how to compare builds and when
 to stop. There is no required layout under the Prow build prefix.
-The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.py)
+The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.ts)
 lists one directory or searches one page of object metadata recursively.
 Both operations read names and sizes only. Content reads select exact files
 and byte ranges. A server may decompress a file and ignore the requested
@@ -192,15 +192,20 @@ agent cited before drawing conclusions about a different browser context.
 
 ### Local checks
 
-Use Python 3.10+ with `PyYAML` and `jsonschema`, plus `curl` for the helper.
-Choose a fresh directory for independent experiments.
+Use the Node version in `.nvmrc` and `curl` for the helper. Node runs the
+TypeScript files directly with built-in type stripping. Keep syntax erasable
+and use explicit `.ts` extensions for local imports. The setup command installs
+the YAML, JSON Schema, CSV and XML libraries locally without changing the
+application workspace. The sandbox receives the helper and the XML parser.
+Choose a fresh output directory for independent experiments.
 
 ```bash
 dir=.fullsend/rhdh/scripts/nightly
-python3 -m unittest discover -s "$dir" -v
+node "$dir/setup.ts"
+node --test "$dir"/*.test.ts
 fullsend lint e2e-triage --offline --strict --forge github
 out=$(mktemp -d)
-python3 "$dir/triage.py" collect --scope all --folder "$out"
+node "$dir/triage.ts" collect --scope all --folder "$out"
 cat "$out/target/evidence.json"
 ```
 
@@ -208,13 +213,13 @@ If the batch has an F1, try any of the following selections. Replace
 the file and folder arguments with paths from the listing.
 
 ```bash
-helper="$out/target/artifacts.py"
-python3 "$helper" ls F1
-python3 "$helper" ls F1 artifacts
-python3 "$helper" find F1 artifacts --match .png --page 1
-python3 "$helper" read F1 build-log.txt --tail --bytes 32000
-python3 "$helper" read F1 build-log.txt --view timing --bytes 2000000
-python3 "$helper" source F1 e2e-tests/playwright.config.ts
+helper="$out/target/artifacts.ts"
+node "$helper" ls F1
+node "$helper" ls F1 artifacts
+node "$helper" find F1 artifacts --match .png --page 1
+node "$helper" read F1 build-log.txt --tail --bytes 32000
+node "$helper" read F1 build-log.txt --view timing --bytes 2000000
+node "$helper" source F1 e2e-tests/playwright.config.ts
 ```
 
 For a trace, substitute the archive path, member names and action ID
@@ -222,11 +227,11 @@ from your own selections.
 
 ```bash
 archive='path/from/listing.zip'
-python3 "$helper" read F1 "$archive" --view trace
-python3 "$helper" read F1 "$archive" --member test.trace --view errors
-python3 "$helper" read F1 "$archive" --member 0-trace.trace --view actions
-python3 "$helper" read F1 "$archive" --member 0-trace.trace --view snapshots --call call@6
-python3 "$helper" read F1 "$archive" --member 0-trace.network --view requests --failed
+node "$helper" read F1 "$archive" --view trace
+node "$helper" read F1 "$archive" --member test.trace --view errors
+node "$helper" read F1 "$archive" --member 0-trace.trace --view actions
+node "$helper" read F1 "$archive" --member 0-trace.trace --view snapshots --call call@6
+node "$helper" read F1 "$archive" --member 0-trace.network --view requests --failed
 ```
 
 Use `--page` for the next metadata page and `--skip` for additional matches
