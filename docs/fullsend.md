@@ -128,7 +128,10 @@ of scheduled state.
 The collector reads paginated GCS listings and individual completion records.
 A failed Prow step can have passing tests. Inspect the build log and each
 deployment's reporting files before JUnit. A timeout can leave a provisional
-failure with count N/A. The collector also samples runtime progress if present.
+failure with count N/A. When Prow explicitly removes a log and no deployment
+results remain, the report preserves the failure, marks its cause unknown
+and skips inference for that build. The collector also samples runtime
+progress if present.
 The report links each observation to the build and shows the measured
 interval between the last Playwright project start and the failed test
 step when both timestamps exist. Runtime events can be concurrent and

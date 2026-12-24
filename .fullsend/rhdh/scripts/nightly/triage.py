@@ -117,6 +117,10 @@ def plan(rows, history, *, offline=False):
         except (ValueError, OSError, KeyError, TypeError):
             row["status"] = "EVIDENCE_ERROR"
             continue
+        if info.get("evidence_gap"):
+            # Preserve the terminal Prow failure without asking the model to guess.
+            row["evidence_gap"] = info["evidence_gap"]
+            continue
         info["last_green"] = max(
             (
                 r["start"]
@@ -247,7 +251,9 @@ def report(batch, findings):
         key = row["key"]
         ids = [i for i, item in inputs["observations"].items() if item["key"] == key]
         build = link(key) if "/" in key else key
-        details = project_summary(inputs["builds"].get(key, {}))
+        details = row.get("evidence_gap") or project_summary(
+            inputs["builds"].get(key, {})
+        )
         lines.append(
             f"| {', '.join(ids) or '—'} | {build} | {row['status']} | {details or '—'} |"
         )

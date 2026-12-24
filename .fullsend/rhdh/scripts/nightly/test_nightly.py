@@ -130,6 +130,24 @@ class Artifacts(unittest.TestCase):
         self.assertIn("failed to claim", info["signals"][0])
         self.assertEqual(len(list(triage.observations(info))), 1)
 
+    @patch("prow.listing", return_value=[])
+    @patch(
+        "prow.fetch",
+        return_value="This file contained potentially sensitive information and has been removed.\n",
+    )
+    def test_removed_log_keeps_failure_without_invoking_model(self, *_):
+        rows = [FAILURE.copy()]
+        inputs, repeats = triage.plan(rows, {})
+        self.assertEqual(rows[0]["status"], "FAILURE")
+        self.assertFalse(inputs["observations"])
+        self.assertFalse(inputs["builds"])
+        summary = triage.report(
+            {"rows": rows, "inputs": inputs, "repeats": repeats}, []
+        )
+        self.assertIn("Prow removed the build log", summary)
+        self.assertIn("Cause unknown", summary)
+        self.assertIn(prow.PROW + KEY, summary)
+
     def test_xml_declarations(self):
         with self.assertRaises(ValueError):
             prow.failed_tests("<!DOCTYPE a><testcase/>")

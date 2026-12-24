@@ -331,6 +331,12 @@ def evidence(row):
         if projects:
             info["projects"].extend(projects)
             info["step"] = step[len(base) :]
+    if not info["projects"] and log.strip() == (
+        "This file contained potentially sensitive information and has been removed."
+    ):
+        info["evidence_gap"] = (
+            "Prow removed the build log. No deployment results are available. Cause unknown."
+        )
     if not info["projects"] and not log:
         raise ValueError("No build log or deployment evidence available")
     return info
