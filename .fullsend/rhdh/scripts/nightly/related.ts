@@ -1,0 +1,103 @@
+import { github, type Builds } from './prow.ts';
+import type { Finding } from './validate.ts';
+
+type Pull = {
+  number: number;
+  title: string;
+  body: string | null;
+  base: { ref: string };
+};
+type Match = { pr: number; build: string; match: string };
+export type Lookup = { complete: boolean; matches: Match[] };
+const repo = 'redhat-developer/rhdh';
+async function* openPulls() {
+  for (let page = 1; page <= 5; page++) {
+    const pulls = (await github(
+      repo + '/pulls?state=open&per_page=100&page=' + page,
+      process.env.PULL_LOOKUP_TOKEN,
+    )) as Pull[];
+    yield* pulls;
+    if (pulls.length < 100) return;
+  }
+  throw Error('Incomplete GitHub listing');
+}
+function* references(
+  id: string,
+  build: string,
+  findings: Finding[],
+): Generator<[string, string]> {
+  yield ['Prow build', build];
+  for (const f of findings) {
+    if (!f.observations.includes(id)) continue;
+    const text = [f.cause, f.evidence, f.next_check].join(' ');
+    for (const name of text.match(/\bshowcase-[a-z0-9-]+/g) ?? [])
+      if (name !== 'showcase-operator') yield ['deployment', name];
+    for (const spec of text.match(/[\w./-]+\/[\w.-]+\.spec\.[jt]sx?/g) ?? [])
+      yield ['test path', spec];
+  }
+}
+export async function lookup(
+  builds: Builds,
+  findings: Finding[],
+  pulls: AsyncIterable<Pull> | Pull[] = openPulls(),
+): Promise<Lookup> {
+  const matches: Match[] = [];
+  try {
+    for await (const pull of pulls) {
+      if (!Number.isSafeInteger(pull.number) || pull.number < 1)
+        throw Error('Invalid PR number');
+      const text = pull.title + '\n' + (pull.body ?? '');
+      for (const [id, info] of Object.entries(builds)) {
+        if (!id.startsWith('F') || info.branch !== pull.base.ref) continue;
+        for (const [match, ref] of references(id, info.key, findings)) {
+          // References have a restricted alphabet. Only dots need escaping.
+          if (
+            new RegExp(
+              '(?<![\\w.-])' + ref.replaceAll('.', '\\.') + '(?![\\w-])',
+            ).test(text)
+          ) {
+            matches.push({ pr: pull.number, build: info.key, match });
+            break;
+          }
+        }
+      }
+    }
+  } catch {
+    return { complete: false, matches };
+  }
+  return { complete: true, matches };
+}
+export function summary(result: Lookup | null) {
+  if (!result) return [];
+  const lines = ['', '### Related open core PRs', ''];
+  if (!result.complete)
+    lines.push('PR lookup incomplete. Check open core PRs manually.');
+  else if (!result.matches.length)
+    lines.push('No exact references found in open PRs on the same branch.');
+  if (result.matches.length)
+    lines.push(
+      'Verify each match before assuming the PR addresses the failure.',
+      '',
+    );
+  for (const group of Map.groupBy(
+    result.matches,
+    (m) => m.pr + ':' + m.match,
+  ).values()) {
+    const { pr, match } = group[0];
+    const ids = group.map((m) => m.build.split('/').at(-1));
+    lines.push(
+      '- [Core PR #' +
+        pr +
+        '](https://github.com/' +
+        repo +
+        '/pull/' +
+        pr +
+        ') mentions the ' +
+        match +
+        ' for ' +
+        ids.join(', ') +
+        '.',
+    );
+  }
+  return lines;
+}

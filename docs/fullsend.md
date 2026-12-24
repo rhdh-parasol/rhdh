@@ -93,3 +93,154 @@ Or pass `bases=release-2.1,release-2.2` on `workflow_dispatch`.
 | `.fullsend/rhdh/cve-schedule.yaml` | Bases / alerts repo for the CVE planner |
 | `.github/workflows/fullsend.yaml` | Event shim |
 | `.github/workflows/fullsend-cve-schedule.yml` | Weekly Dependabot CVE bump fan-out |
+
+## Nightly E2E triage on Parasol
+
+[Fullsend nightly E2E triage](../.github/workflows/fullsend-e2e-nightly.yml)
+runs in `rhdh-parasol/rhdh`. Prow schedules the tests. This workflow reads
+public results and produces a report for CI medics. It does not create
+tickets, post messages, edit tests, or trigger cluster jobs.
+
+### Run and review
+
+- Pull requests touching the agent or workflow run offline tests. For a
+  same-repository PR by a user, the tests are followed by one live batch.
+- After merge, open **Actions → Fullsend nightly E2E triage → Run workflow**.
+  Use `all` or an exact active branch name. A full Prow URL overrides the
+  branch and lookback window. The job must still be active. The default
+  manual dry run stops after metadata discovery. Clear `dry_run` for Fullsend.
+- Scheduled discovery runs at 17 and 47 minutes past each hour from
+  00:17 to 16:47 UTC weekdays, plus 21:17 UTC daily. The default scope is
+  **all active branches**. Set the repository variable `E2E_TRIAGE_SCOPE`
+  to an exact active branch to narrow it or `off` to suspend the schedule.
+- Check the job summary and the `nightly-triage` Markdown and JSON artifact.
+  Each F number identifies a failed build. A G number identifies an optional
+  earlier successful build of the same job. Findings cite selected evidence
+  by read ID. The read index includes file basenames, views, source references
+  and selected byte counts. Ranges can overlap. Check the linked Prow build before
+  acting. Open PR matches are leads for review.
+
+### Discovery
+
+Each run resolves an inventory from the current
+[OpenShift CI job directory](https://github.com/openshift/release/tree/master/ci-operator/jobs/redhat-developer/rhdh).
+The runner reads the exact Git blobs from a single directory listing.
+It selects scheduled E2E nightlies with matching RHDH repository and
+branch references. New releases and job removals follow the CI definitions.
+An unavailable inventory fails discovery. New jobs without a run appear
+as `NO_BUILDS`.
+
+The runner reads Prow listings, `started.json` and `finished.json` over the
+last 72 hours. It gives the agent only the build identities, timing and status
+metadata and the helper. A batch contains up to six failures, prioritizing
+fewer attempts and then older builds. Pending and queued builds are revisited
+in the window. Scheduled runs alone restore and publish the `nightly-state`
+checkpoint. Completed builds are remembered for 30 days. Losing state can
+cause a 72-hour replay. Rejected analyses and failures without any cited
+reads remain eligible for retry. Each new failed build gets its own review
+even when an earlier failure looks similar.
+
+### How the agent investigates
+
+The agent chooses which evidence to examine, how to compare builds and when
+to stop. There is no required layout under the Prow build prefix.
+The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.ts)
+lists one directory or searches one page of object metadata recursively.
+Both operations read names and sizes only. Content reads select exact files
+and byte ranges. A server may decompress a file and ignore the requested
+range. The helper then caches the bounded response and returns only the
+requested slice. The agent can inspect text, JUnit reports, timing data and
+images. Images stay in private temporary storage for the agent's Read tool.
+Source lookups read public RHDH files at a specified commit or branch tip.
+A branch tip may differ from the revision under test.
+
+The helper caches selections within the batch. Individual ranges are limited
+to 4 MiB. A selected Playwright trace can use up to 24 MiB. The investigation
+shares a 48 MiB transfer budget and up to 140 cached requests.
+An unavailable or redacted artifact is a gap in the evidence. A diagnosis
+requires a build artifact citation for every affected F. Multiple causes
+may share an F. The runner checks the schema, coverage and citation IDs
+against the helper's read index. These checks cannot establish whether
+the interpretation is correct. The runner also looks for exact build,
+deployment and spec references in open core PRs on the affected branch.
+PR descriptions stay outside the agent. Transcript uploads are disabled.
+Only reports and scheduled state are published as workflow artifacts.
+
+### Inspect a Playwright trace
+
+The nightly harness uses the overlay's
+`ghcr.io/redhat-developer/rhdh-fullsend-code:0.57.1` image. Playwright 1.61.1
+and Chromium are preinstalled. The harness sets `PLAYWRIGHT_BROWSERS_PATH`
+to `/tmp/playwright-browsers` for DOM snapshots.
+
+The agent can choose a ZIP from any build directory, including hashed
+attachments in Playwright reports. Listing artifacts retrieves names and
+sizes only. When the agent requests `--view trace`, the helper downloads the
+selected ZIP in full, caches it and calls `playwright trace open`. Each trace
+uses its own private working directory so identically named files from
+different builds stay separate. The agent runs the native CLI there to inspect
+actions, errors, requests, console messages, screenshots or DOM snapshots.
+
+A successful open returns a summary, the directory and a citation for the
+selected archive. The report records the trace file and size. The individual
+CLI commands are private to the investigation. Check the finding for the
+action or request that supports it. Unreadable or oversized archives and
+Prow removal notices cannot support a diagnosis. The transfer budget applies
+to the downloaded ZIP. Playwright extracts it locally. Run
+`playwright trace close` to release the extracted files.
+
+### Local checks
+
+Use the Node version in `.nvmrc` and `curl` for the helper. Node runs the
+TypeScript files directly with built-in type stripping. Keep syntax erasable
+and use explicit `.ts` extensions for local imports. The setup command installs
+the YAML, JSON Schema, CSV and XML libraries locally without changing the
+application workspace. The sandbox receives the helper and the XML parser.
+Choose a fresh output directory for independent experiments.
+
+```bash
+dir=.fullsend/rhdh/scripts/nightly
+node "$dir/setup.ts"
+node --test "$dir"/*.test.ts
+fullsend lint e2e-triage --offline --strict --forge github
+out=$(mktemp -d)
+node "$dir/triage.ts" collect --scope all --folder "$out"
+cat "$out/target/evidence.json"
+```
+
+If the batch has an F1, try any of the following selections. Replace
+the file and folder arguments with paths from the listing.
+
+```bash
+helper="$out/target/artifacts.ts"
+node "$helper" ls F1
+node "$helper" ls F1 artifacts
+node "$helper" find F1 artifacts --match .png --page 1
+node "$helper" read F1 build-log.txt --tail --bytes 32000
+node "$helper" read F1 build-log.txt --view timing --bytes 2000000
+node "$helper" source F1 e2e-tests/playwright.config.ts
+```
+
+For local trace inspection, use the same Playwright CLI on your PATH.
+Snapshots also require matching Chromium. Choose a path from the listing
+and substitute your action number for `2`. Use the returned directory only
+after a successful open.
+
+```bash
+node "$helper" find F1 --match .zip
+node "$helper" read F1 'path/from/listing.zip' --view trace
+cd '<content.directory>'
+playwright trace actions --errors-only
+playwright trace action 2
+playwright trace errors
+playwright trace requests --failed
+playwright trace console --errors-only
+playwright trace snapshot 2 --name before
+playwright trace close
+```
+
+Use `--page` for the next metadata page and `--skip` for additional matches
+within a page. The first page alone cannot establish that a file is absent.
+For offline metadata replay, add `--replay builds.csv` with columns
+`prow_url`, `start_utc` (ISO UTC seconds) and `prow` (terminal result).
+Offline replay accepts historical job names and makes no network requests.
