@@ -129,7 +129,12 @@ The collector reads paginated GCS listings and individual completion records.
 A failed Prow step can have passing tests. Inspect the build log and each
 deployment's reporting files before JUnit. A timeout can leave a provisional
 failure with count N/A. The collector also samples runtime progress if present.
-It caps detailed analysis at six failed builds per run, oldest first. More
+The report links each observation to the build and shows the measured
+interval between the last Playwright project start and the failed test
+step when both timestamps exist. Runtime events can be concurrent and
+record repeated deployments. Their last timestamps are not project starts.
+The collector samples up to twelve failed JUnit test cases per deployment
+and reports omissions. It caps analysis at six builds, oldest first. More
 are listed as queued and picked up by later scheduled runs within the window.
 Manually replay older builds by URL.
 

@@ -167,6 +167,31 @@ def safe(text):
     )
 
 
+def project_summary(info):
+    parts = []
+    for project in info.get("projects", []):
+        name = project.get("project", "reporting")
+        status = project["status"]
+        if project.get("count") is not None:
+            status += f" ({project['count']})"
+        if project.get("omitted_tests"):
+            status += f", {project['omitted_tests']} beyond sample"
+        parts.append(f"{name} {status}")
+    return ", ".join(parts)
+
+
+def sources(inputs):
+    """Expose only a runner-built index. Raw evidence never goes in the report."""
+    return {
+        obs_id: {
+            "build": item["key"],
+            "project": item.get("project"),
+            "status": item["status"],
+        }
+        for obs_id, item in inputs["observations"].items()
+    }
+
+
 def report(batch, findings):
     rows = batch["rows"]
     counts = Counter(r["status"] for r in rows)
@@ -174,31 +199,30 @@ def report(batch, findings):
     lines = [
         "## RHDH nightly E2E triage",
         "",
-        f"**{len(rows)} builds or checks** · "
-        + " · ".join(f"{k} {v}" for k, v in sorted(counts.items())),
+        " · ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        or "No new builds in this window.",
         "",
         f"Fullsend findings: {len(findings)} · Repeated observations: {len(batch['repeats'])}",
-        "",
     ]
     if inputs["observations"] and not findings:
-        lines.append(
-            "**No validated analysis.** The affected builds remain eligible for retry."
+        lines.extend(
+            [
+                "",
+                "**No validated analysis.** The affected builds remain eligible for retry.",
+            ]
         )
     for finding in findings:
-        keys = sorted(
-            {inputs["observations"][i]["key"] for i in finding["observations"]}
-        )
         lines.extend(
             [
                 "",
                 f"### {finding['category']} · {finding['confidence']} confidence",
+                "**Affected** — " + ", ".join(finding["observations"]),
+                "",
                 safe(finding["cause"]),
                 "",
                 safe(finding["evidence"]),
                 "",
                 "**Next check** — " + safe(finding["next_check"]),
-                "",
-                " · ".join(link(key) for key in keys),
             ]
         )
     for repeat in batch["repeats"]:
@@ -206,18 +230,46 @@ def report(batch, findings):
             f"- {link(repeat['key'])} repeats {link(repeat['previous'])} — "
             + safe(repeat["finding"]["cause"])
         )
-    lines += ["", "### Build status", ""]
+    if rows:
+        lines += [
+            "",
+            "### Build evidence",
+            "",
+            "| Observations | Prow build | Result | Projects |",
+            "|---|---|---|---|",
+        ]
     for row in rows:
         key = row["key"]
-        detail = inputs["builds"].get(key, {})
-        states = [
-            f"{p.get('project', 'reporting')} {p['status']}"
-            for p in detail.get("projects", [])
-        ]
+        ids = [i for i, item in inputs["observations"].items() if item["key"] == key]
+        build = link(key) if "/" in key else key
+        details = project_summary(inputs["builds"].get(key, {}))
         lines.append(
-            f"- {link(key) if '/' in key else key} — {row['status']}  "
-            + ", ".join(states)
+            f"| {', '.join(ids) or '—'} | {build} | {row['status']} | {details or '—'} |"
         )
+    times = [
+        (key, info["timeline"])
+        for key, info in inputs["builds"].items()
+        if info.get("timeline", {}).get("last_project")
+    ]
+    if times:
+        lines += [
+            "",
+            "### Measured step timings",
+            "",
+            "The interval includes any work between the last project start and the test step failure.",
+            "",
+            "| Build log | Last project | Start UTC | Step failed UTC | Interval |",
+            "|---|---|---|---|---|",
+        ]
+        for key, timeline in times:
+            m, s = divmod(
+                timeline["seconds_from_last_project_start_to_step_failure"], 60
+            )
+            url = f"{prow.GCS}/{prow.BUCKET}/logs/{key}/build-log.txt"
+            lines.append(
+                f"| [{key.split('/')[-1]}]({url}) | {timeline['last_project']} | "
+                f"{timeline['starts'][-1]['started']} | {timeline['step_failed']} | {m}m {s}s |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -234,7 +286,11 @@ def finish(folder, result=None):
             item = inputs["observations"][obs_id].copy()
             key = item.pop("key")
             sig = fingerprint(item)
-            if sig:
+            if (
+                sig
+                and finding["confidence"] != "low"
+                and finding["category"] != "unknown"
+            ):
                 known.setdefault(key, {})[sig] = {
                     k: finding[k] for k in ("cause", "category", "next_check")
                 }
@@ -252,7 +308,12 @@ def finish(folder, result=None):
         {
             "runs": batch["rows"],
             "findings": findings,
-            "sources": {i: o["key"] for i, o in inputs["observations"].items()},
+            "sources": sources(inputs),
+            "timelines": {
+                key: info["timeline"]
+                for key, info in inputs["builds"].items()
+                if info.get("timeline")
+            },
             "repeats": batch["repeats"],
         },
     )

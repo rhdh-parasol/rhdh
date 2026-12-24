@@ -18,7 +18,12 @@ build. Use history as context only. Never include historical IDs as observations
 
 - Prow's terminal state wins. Reporting may be provisional during a timeout.
   A missing count is unknown. An interrupted project need not have JUnit.
-  For a timeout separate the time consumed before runtime from its last phase.
+  Use timeline.starts for project start times and the measured interval to
+  step failure when present. Without markers, timing is unknown. The last six
+  progress events describe only the tail of a sequence of repeated operations.
+  Never infer a project start from them. Phase totals can overlap, so use
+  them as evidence of repeated work, never as wall-clock time. Distinguish
+  termination by a deadline from an unproven cause of the slowdown.
 - Green projects and successful retries cannot justify a test change. A failing
   deployment can prevent every test. Use infra_flake only with transient evidence.
 - Use test_fix only for a concrete local test defect. Explain which spec or

@@ -200,3 +200,52 @@ class Analysis(unittest.TestCase):
         triage.plan(rows, {})
         self.assertEqual(rows[0]["status"], "EVIDENCE_ERROR")
         self.assertEqual(rows[-1]["status"], "QUEUED")
+
+
+class Timing(unittest.TestCase):
+    LOG = """
+[2026-12-24T04:14:25Z] Running Playwright project 'showcase' against namespace 'showcase'
+[2026-12-24T04:17:27Z] Running Playwright project 'showcase-runtime' against namespace 'showcase-runtime'
+[runtime] {"timestamp":"2026-12-24T06:06:48Z","phase":"deploy","event":"started"}
+INFO[2026-12-24T06:09:18Z] Step phase test failed after 2h1m52s.
+"""
+
+    def test_project_start_is_not_the_last_progress_record(self):
+        timeline = prow.project_timeline(self.LOG)
+        self.assertEqual(timeline["last_project"], "showcase-runtime")
+        self.assertEqual(
+            timeline["seconds_from_last_project_start_to_step_failure"], 6711
+        )
+        self.assertEqual(prow.project_timeline(self.LOG.split("[runtime]")[1]), {})
+        summary = triage.report(
+            {
+                "rows": [FAILURE],
+                "inputs": {"builds": {KEY: {"timeline": timeline}}, "observations": {}},
+                "repeats": [],
+            },
+            [],
+        )
+        self.assertIn("111m 51s", summary)
+
+    def test_aggregate_repeated_deploys_and_ignore_partial_final_event(self):
+        line = '[runtime] {"phase":"deploy","event":"completed","durationMs":42000}\n'
+        result = prow.progress("root/", line * 8 + '[runtime] {"phase":')
+        self.assertEqual(len(result["last_events"]), 6)
+        self.assertEqual(
+            result["phase_totals"]["deploy"], {"count": 8, "sum_ms": 336000}
+        )
+
+    @patch("prow.fetch", return_value="")
+    @patch("prow.listing", return_value=[])
+    def test_missing_logs_remain_retryable(self, *_):
+        rows = [FAILURE.copy()]
+        triage.plan(rows, {})
+        self.assertEqual(rows[0]["status"], "EVIDENCE_ERROR")
+
+    def test_post_step_failure_with_all_projects_green(self):
+        obs = list(
+            triage.observations(
+                {"projects": [{"project": "showcase", "status": "passed"}]}
+            )
+        )
+        self.assertEqual(obs, [{"status": "job failed outside reported projects"}])

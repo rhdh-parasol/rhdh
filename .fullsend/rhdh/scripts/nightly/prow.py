@@ -3,10 +3,11 @@
 import json
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
 BUCKET = "test-platform-results-public"
@@ -29,8 +30,6 @@ def parse_url(url):
 
 
 def read(url, *, missing=None, limit=2_000_000, tail=False):
-    from urllib.request import Request
-
     request = Request(url, headers={"Range": f"bytes=-{limit}"} if tail else {})
     for attempt in range(3):
         try:
@@ -109,6 +108,8 @@ def discover(job, build, since, done):
         result = finished.get("result")
         if result is None and isinstance(finished.get("passed"), bool):
             result = "SUCCESS" if finished["passed"] else "FAILURE"
+        if result not in (None, "FAILURE", "ERROR", "SUCCESS", "ABORTED"):
+            result = "METADATA_ERROR"
         yield {
             "key": key,
             "start": start,
@@ -150,34 +151,93 @@ def failed_tests(xml):
     return tests
 
 
-def progress(root):
-    events = []
-    paths = list(listing(root + "runtime-progress/", files=True))
-    for path in paths[:12]:
-        if not re.fullmatch(r"[\w.-]+\.jsonl", path.rsplit("/", 1)[-1]):
+def project_timeline(log):
+    """Project starts are measured from shell markers, never inferred from a trace tail."""
+    starts = []
+    failed_at = None
+    for line in log.splitlines():
+        text = ANSI.sub("", line)
+        match = re.search(r"\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\]", text)
+        if not match:
             continue
-        for line in fetch(path, limit=100_000).splitlines():
-            event = json.loads(line)
-            events.append(
-                {
-                    k: clean(str(event[k]))
-                    for k in (
-                        "timestamp",
-                        "phase",
-                        "event",
-                        "provider",
-                        "installMethod",
-                        "retry",
-                        "durationMs",
-                        "errorCode",
-                    )
-                    if k in event
-                }
+        name = re.search(r"Running Playwright project '([a-zA-Z0-9_.-]{1,100})'", text)
+        if name:
+            starts.append({"project": name[1], "started": match[1]})
+        if "Step phase test failed after" in text:
+            failed_at = match[1]
+    if not starts:
+        return {}
+    timeline = {"starts": starts[-20:]}
+    if failed_at:
+        timeline["step_failed"] = failed_at
+        elapsed = datetime.strptime(
+            failed_at, "%Y-%m-%dT%H:%M:%SZ"
+        ) - datetime.strptime(starts[-1]["started"], "%Y-%m-%dT%H:%M:%SZ")
+        if elapsed.total_seconds() >= 0:
+            timeline["last_project"] = starts[-1]["project"]
+            timeline["seconds_from_last_project_start_to_step_failure"] = int(
+                elapsed.total_seconds()
             )
-    return sorted(events, key=lambda e: e.get("timestamp", ""))[-6:]
+    return timeline
 
 
-def deployments(root):
+def progress(root, log):
+    # Inspect the full set of emitted events when available. On older or
+    # interrupted runs the only usable records may be in the artifacts.
+    lines = [
+        line.partition("[runtime] ")[2]
+        for line in log.splitlines()
+        if "[runtime] {" in line
+    ]
+    if not lines:
+        paths = list(listing(root + "runtime-progress/", files=True))
+        for path in paths[:12]:
+            if re.fullmatch(r"[\w.-]+\.jsonl", path.rsplit("/", 1)[-1]):
+                lines.extend(fetch(path, limit=100_000).splitlines())
+
+    events = []
+    phases = {}
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # The process can be killed mid-record.
+        if not isinstance(event, dict) or not isinstance(event.get("phase"), str):
+            continue
+        phase = clean(event["phase"])
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", phase):
+            continue
+        if event.get("event") in ("completed", "failed") and isinstance(
+            event.get("durationMs"), int
+        ):
+            metrics = phases.setdefault(phase, {"count": 0, "sum_ms": 0})
+            metrics["count"] += 1
+            metrics["sum_ms"] += event["durationMs"]
+        events.append(
+            {
+                k: clean(str(event[k]))
+                for k in (
+                    "timestamp",
+                    "phase",
+                    "event",
+                    "provider",
+                    "installMethod",
+                    "retry",
+                    "durationMs",
+                    "errorCode",
+                )
+                if k in event
+            }
+        )
+    return {
+        "phase_totals": dict(
+            sorted(phases.items(), key=lambda p: -p[1]["sum_ms"])[:10]
+        ),
+        "last_events": sorted(events, key=lambda e: e.get("timestamp", ""))[-6:],
+    }
+
+
+def deployments(root, log=""):
     fields = (
         "DEPLOYMENT_NAMESPACE",
         "FAILED_TO_DEPLOY",
@@ -210,14 +270,19 @@ def deployments(root):
                 "tests failed" if count.isdigit() and int(count) else "incomplete"
             )
             item["count"] = int(count) if count.isdigit() else None
-            xml = fetch(target + "junit-results.xml", missing="", limit=6_000_000)
-            if xml:
-                try:
-                    item["tests"] = failed_tests(xml)[:12]
-                except (ElementTree.ParseError, ValueError):
-                    item["junit"] = "unreadable"
+            try:
+                xml = fetch(target + "junit-results.xml", missing="", limit=6_000_000)
+                if xml:
+                    tests = failed_tests(xml)
+                    item["tests"] = tests[:12]
+                    if len(tests) > 12:
+                        item["omitted_tests"] = len(tests) - 12
+                else:
+                    item["junit"] = "missing"
+            except (ElementTree.ParseError, ValueError):
+                item["junit"] = "unreadable"
             if label == "showcase-runtime":
-                item["progress"] = progress(target)
+                item["progress"] = progress(target, log)
         else:
             item["status"] = "invalid reporting flags"
         results.append(item)
@@ -228,10 +293,18 @@ def evidence(row):
     job, number = row["key"].split("/")
     branch, suite = job.removeprefix(PREFIX).split("-e2e-", 1)
     base = f"logs/{job}/{number}/"
-    log = fetch(base + "build-log.txt", limit=350_000, tail=True, missing="")
+    log = fetch(base + "build-log.txt", limit=2_000_000, tail=True, missing="")
     signals = []
     for line in log.splitlines():
         text = ANSI.sub("", line)
+        if text.startswith("{"):
+            try:
+                record = json.loads(text)
+                message = record.get("msg") if isinstance(record, dict) else None
+                if isinstance(message, str):
+                    text = message
+            except json.JSONDecodeError:
+                pass
         if re.search(
             r"(?i)did not finish before|step .* failed after|error: |failed to (deploy|claim)|"
             r"crashloopbackoff|imagepullbackoff|timed out|playwright project .+ RESULT:",
@@ -243,8 +316,9 @@ def evidence(row):
     info = {
         **row,
         "branch": branch,
+        "timeline": project_timeline(log),
         "suite": suite,
-        "signals": signals[-12:],
+        "signals": signals[:3] + signals[max(3, len(signals) - 12) :],
         "projects": [],
     }
     path = base + f"artifacts/e2e-{suite}/redhat-developer-rhdh-"
@@ -253,10 +327,10 @@ def evidence(row):
             r"[\w.-]+/", step[len(path) :]
         ):
             continue
-        projects = deployments(step + "artifacts/")
+        projects = deployments(step + "artifacts/", log)
         if projects:
             info["projects"].extend(projects)
             info["step"] = step[len(base) :]
-    if not info["projects"] and not info["signals"]:
-        info["signals"].append("No structured failure evidence available")
+    if not info["projects"] and not log:
+        raise ValueError("No build log or deployment evidence available")
     return info
