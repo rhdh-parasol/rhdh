@@ -1,54 +1,125 @@
+import base64
+import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
-from typing import ClassVar
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import artifacts
+import inspectors
+import inventory
 import prow
 import related
 import triage
 
-JOB, OPERATOR = prow.PILOT
+JOB = prow.PREFIX + "main-e2e-ocp-helm-nightly"
 BUILD = "2135949171880890368"
 KEY = JOB + "/" + BUILD
 FAILURE = {"key": KEY, "status": "FAILURE", "start": 100}
 FINDING = {
-    "observations": ["F1"],
     "category": "timeout",
     "confidence": "medium",
-    "cause": "The step ran out of time",
-    "evidence": "Runtime was interrupted",
-    "next_check": "Compare the last completed phase with the previous green build",
+    "observations": ["F1"],
+    "citations": ["F1-111111111111"],
+    "cause": "The showcase-runtime run exceeded the step deadline",
+    "evidence": "Step termination appeared after the project started",
+    "next_check": "Compare cycle counts with the previous green run",
 }
 
 
-class Discovery(unittest.TestCase):
-    def test_inventory(self):
-        self.assertEqual(58, len(set(prow.JOBS)))
-        self.assertTrue(set(prow.PILOT).issubset(prow.JOBS))
-        for job in prow.JOBS:
-            self.assertRegex(
-                job,
-                r"^periodic-ci-redhat-developer-rhdh-(main|release-[0-9.]+)-e2e-[a-z0-9-]+-nightly$",
-            )
-        self.assertEqual(prow.parse_url(prow.PROW + KEY), (JOB, BUILD))
+def job(name=JOB, branch="main"):
+    return {
+        "name": name,
+        "cron": "0 3 * * *",
+        "extra_refs": [{"repo": "rhdh", "org": "redhat-developer", "base_ref": branch}],
+    }
 
-    def test_reject_other_repos_hosts_and_paths(self):
+
+def selection(path="arbitrary/dir/build.log", **kw):
+    opts = {
+        "path": path,
+        "match": "",
+        "revision": "",
+        "offset": 0,
+        "bytes": 1000,
+        "tail": False,
+        "action": "read",
+        "view": "text",
+        "member": "",
+        "skip": 0,
+    }
+    return SimpleNamespace(**{**opts, **kw})
+
+
+class Discovery(unittest.TestCase):
+    @patch("inventory.github")
+    def test_new_release_deletions_and_branch_filter(self, github):
+        name = prow.PREFIX + "release-9.12-e2e-new-suite-nightly"
+        definitions = [job(), job(name, "release-9.12")]
+        sha = "a" * 40
+
+        def snapshot(path):
+            if path.startswith("/contents/"):
+                return [
+                    {"type": "file", "name": "new-periodics.yaml", "sha": sha},
+                    {"type": "file", "name": "other-presubmits.yaml", "sha": "bad"},
+                ]
+            self.assertEqual(path, "/git/blobs/" + sha)
+            raw = json.dumps({"periodics": definitions}).encode()
+            return {"content": base64.b64encode(raw), "sha": sha, "encoding": "base64"}
+
+        github.side_effect = snapshot
+        self.assertEqual(inventory.active_jobs(), [JOB, name])
+        self.assertEqual(inventory.active_jobs("release-9.12"), [name])
+        definitions.pop(0)
+        self.assertEqual(inventory.active_jobs(), [name])
+        with self.assertRaises(ValueError):
+            inventory.active_jobs("main")
+
+    def test_ignore_foreign_inactive_and_mismatched_refs(self):
+        entries = [
+            job(),
+            job(JOB, "release-2.3"),
+            job(JOB.replace("-e2e-", "-cleanup-")),
+            dict(job(), cron=""),
+            dict(job(), disabled=True),
+            dict(job(), extra_refs=[dict(job()["extra_refs"][0], repo="other")]),
+        ]
+        self.assertEqual(
+            list(inventory.parse(json.dumps({"periodics": entries}))), [JOB]
+        )
+
+    @patch("inventory.github", return_value=[])
+    def test_fail_closed_when_inventory_missing(self, _):
+        with self.assertRaises(ValueError):
+            inventory.active_jobs()
+
+    def test_manual_url_must_be_in_live_inventory(self):
+        self.assertEqual(prow.parse_url(prow.PROW + KEY), (JOB, BUILD))
+        with self.assertRaises(ValueError):
+            triage.collect([], prow.PROW + KEY, {}, 0)
         for url in (
-            "https://example.com/" + KEY,
+            "https://example.org/" + KEY,
+            prow.PROW + KEY + "/bad",
             prow.PROW + KEY + "?x",
             prow.PROW + KEY.replace("rhdh-", "rhdh-plugin-export-overlays-"),
-            prow.PROW + JOB + "/../../other",
-            prow.PROW + KEY + "\nfoo=bar",
         ):
             with self.assertRaises(ValueError):
                 prow.parse_url(url)
 
+    @patch("prow.listing", return_value=[])
+    def test_freshly_registered_job(self, _):
+        self.assertEqual(
+            triage.collect([JOB], "", {}, 90), [{"key": JOB, "status": "NO_BUILDS"}]
+        )
+
     @patch("prow.read")
-    def test_paginated_reruns(self, read):
+    def test_paginated_builds_read_metadata_only(self, read):
         prefix = f"logs/{JOB}/"
-        ids = [str(int(BUILD) + i) for i in range(5)]
+        ids = [str(int(BUILD) - i) for i in range(5)]
         read.side_effect = [
             json.dumps(
                 {
@@ -65,254 +136,292 @@ class Discovery(unittest.TestCase):
             '{"result":"SUCCESS"}',
             '{"timestamp":50}',
         ]
-        rows = list(prow.discover(JOB, None, 90, {JOB + "/" + ids[1]: {}}))
+        rows = list(prow.discover(JOB, None, 90, {JOB + "/" + ids[1]}))
         self.assertEqual([r["status"] for r in rows], ["PENDING", "FAILURE", "SUCCESS"])
         self.assertIn("pageToken=next", read.call_args_list[1].args[0])
-        self.assertEqual(rows[1]["key"], JOB + "/" + ids[3])
+        self.assertTrue(
+            all(
+                call.args[0].endswith(("started.json", "finished.json"))
+                for call in read.call_args_list[2:]
+            )
+        )
 
-    @patch("prow.discover", side_effect=OSError("unavailable"))
-    def test_unavailable_is_visible(self, _):
+    @patch("prow.discover", side_effect=OSError())
+    def test_listing_error_visible(self, _):
         self.assertEqual(
-            [r["status"] for r in triage.collect("pilot", "", {}, 90)],
-            ["DISCOVERY_ERROR"] * 2,
+            triage.collect([JOB], "", {}, 0)[0]["status"], "DISCOVERY_ERROR"
         )
 
 
-class Artifacts(unittest.TestCase):
-    @patch("prow.progress", return_value=[{"phase": "deploy"}])
-    @patch(
-        "prow.fetch",
-        side_effect=[
-            "showcase\nshowcase-runtime\n",
-            "false\nfalse\n",
-            "false\ntrue\n",
-            "0\nN/A\n",
-            "",
-        ],
-    )
-    def test_interrupted_runtime(self, fetch, _):
-        projects = prow.deployments("root/")
-        self.assertEqual(projects[0]["status"], "passed")
-        self.assertEqual(projects[1]["status"], "incomplete")
-        self.assertIsNone(projects[1]["count"])
-        self.assertEqual(projects[1]["progress"], [{"phase": "deploy"}])
-        self.assertEqual(fetch.call_count, 5)
-
-    @patch(
-        "prow.fetch",
-        side_effect=[
-            "showcase\nrbac",
-            "false\ntrue",
-            "true\ntrue",
-            "2\nN/A",
-            (
-                '<testsuite><testcase name="one"><failure message="not found"/></testcase>'
-                '<testcase name="two"><error>token=private</error></testcase></testsuite>'
-            ),
-        ],
-    )
-    def test_deploy_failure_and_two_tests(self, _):
-        items = list(triage.observations({"projects": prow.deployments("root/")}))
-        self.assertEqual(len(items), 3)
-        self.assertEqual(items[1]["test"]["error"], "[redacted]")
-        self.assertEqual(items[2]["status"], "deployment failed")
-
-    @patch("prow.fetch", side_effect=["showcase\nrbac", "true", "false", "0"])
-    def test_partial_arrays(self, _):
-        self.assertEqual(
-            prow.deployments("root/"), [{"status": "incomplete reporting arrays"}]
+class Browsing(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.browser = artifacts.Browser(
+            "F1", triage.metadata(FAILURE), self.base / "cache", self.base / "out"
         )
 
-    @patch("prow.listing", return_value=[])
-    @patch("prow.fetch", return_value="error: failed to claim cluster")
-    def test_no_playwright(self, _, listing):
-        info = prow.evidence(FAILURE)
-        self.assertIn("failed to claim", info["signals"][0])
-        self.assertEqual(len(list(triage.observations(info))), 1)
-
-    @patch("prow.listing", return_value=[])
-    @patch(
-        "prow.fetch",
-        return_value="This file contained potentially sensitive information and has been removed.\n",
-    )
-    def test_removed_log_keeps_failure_without_invoking_model(self, *_):
-        rows = [FAILURE.copy()]
-        inputs, repeats = triage.plan(rows, {})
-        self.assertEqual(rows[0]["status"], "FAILURE")
-        self.assertFalse(inputs["observations"])
-        self.assertFalse(inputs["builds"])
-        summary = triage.report(
-            {"rows": rows, "inputs": inputs, "repeats": repeats}, []
+    @patch("artifacts.download")
+    def test_metadata_only_varied_layout_cache_and_paging(self, fetch):
+        root = self.browser.root
+        name = "unknown/step/nested/report.txt"
+        fetch.side_effect = [
+            json.dumps(
+                {
+                    "prefixes": [root + "unknown/"],
+                    "items": [
+                        {"name": root + "huge.zip", "size": "8000000000"},
+                        {"name": "other/root/ignore", "size": "4"},
+                    ],
+                }
+            ).encode(),
+            b'{"nextPageToken":"go"}',
+            json.dumps({"items": [{"name": root + name, "size": "3"}]}).encode(),
+        ]
+        self.assertEqual(self.browser.list()["objects"][1]["bytes"], 8_000_000_000)
+        self.assertEqual(self.browser.list()["objects"][0]["path"], "unknown/")
+        result = self.browser.list("unknown", True, "report", page=2)
+        self.assertEqual(result["objects"], [{"path": name, "bytes": 3}])
+        self.assertEqual(fetch.call_count, 3)
+        self.assertTrue(
+            all(
+                "/storage/v1/b/" in c.args[0] and c.args[2] is None
+                for c in fetch.call_args_list
+            )
         )
-        self.assertIn("Prow removed the build log", summary)
-        self.assertIn("Cause unknown", summary)
-        self.assertIn(prow.PROW + KEY, summary)
+        self.assertFalse((self.base / "out" / "reads.jsonl").exists())
 
-    def test_xml_declarations(self):
+    @patch("artifacts.download", return_value=b"public\npassword=secret\n")
+    def test_bounded_selection_redaction_and_citation(self, fetch):
+        result = self.browser.open(selection(tail=True))
+        self.browser.open(selection(tail=True))
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[2], "-1000")
+        self.assertNotIn("secret", json.dumps(result))
+        reads = triage.read_index(self.base / "out" / "reads.jsonl", {"F1": FAILURE})
+        self.assertEqual(reads[result["cite"]]["name"], "build.log")
+        self.assertNotIn("public", json.dumps(reads))
+
+    @patch("artifacts.download")
+    def test_bad_paths_and_sizes_do_not_request(self, fetch):
+        for path in [
+            "../other",
+            "a/../b",
+            "/absolute",
+            "a//b",
+            "x\nb",
+            "kubeconfig",
+            "secrets/data",
+        ]:
+            with self.assertRaises(ValueError):
+                self.browser.open(selection(path))
         with self.assertRaises(ValueError):
-            prow.failed_tests("<!DOCTYPE a><testcase/>")
+            self.browser.open(selection(bytes=artifacts.LIMIT + 1))
+        with self.assertRaises(ValueError):
+            self.browser.open(selection(action="source", revision="../other"))
+        fetch.assert_not_called()
+
+    @patch("artifacts.download", return_value=b"const value=42;")
+    def test_read_source_at_explicit_revision(self, fetch):
+        self.browser.open(selection("a/b.ts", action="source", revision="d" * 40))
+        self.assertEqual(
+            fetch.call_args.args[0], artifacts.SOURCE + "/" + "d" * 40 + "/a/b.ts"
+        )
+
+    @patch("artifacts.download")
+    def test_trace_reads_only_index_and_requested_member(self, fetch):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("attachments/large.jpg", b"x" * 100_000)
+            z.writestr("trace.trace", "one\ntwo")
+        data = buf.getvalue()
+
+        def ranged(url, limit, span):
+            if span is None:
+                return json.dumps({"size": len(data)}).encode()
+            start, end = map(int, span.split("-"))
+            return data[start : end + 1]
+
+        fetch.side_effect = ranged
+        index = self.browser.open(selection("trace.zip", view="zip"))
+        self.assertEqual(index["content"]["matches"], 2)
+        result = self.browser.open(selection("trace.zip", member="trace.trace"))
+        self.assertLess(result["bytes"], 1000)
+        self.assertEqual(result["content"]["matching_lines"], 2)
+        with self.assertRaises(ValueError):
+            self.browser.open(selection("trace.zip", member="../unsafe"))
+
+    @patch("artifacts.download", return_value=b"\x89PNG\r\n\x1a\nexample")
+    def test_image_stays_in_private_cache(self, _):
+        image = self.browser.open(selection("screenshot.png", view="image"))
+        self.assertEqual(
+            Path(image["content"]["inspect_with_Read"]).parent, self.base / "cache"
+        )
+        self.assertEqual(
+            [p.name for p in (self.base / "out").iterdir()], ["reads.jsonl"]
+        )
+
+    @patch("artifacts.download", return_value=artifacts.REMOVED)
+    def test_removed_image_is_a_notice(self, _):
+        result = self.browser.open(selection("removed.png", view="image"))
+        self.assertIn("removed", result["content"])
+
+    def test_junit_and_invalid_xml(self):
+        cases = inspectors.failed_tests(
+            '<testsuite><testcase name="fail"><failure message="bad"/></testcase><testcase name="error"><error>oops</error></testcase></testsuite>'
+        )
+        self.assertEqual(len(cases), 2)
+        with self.assertRaises(ValueError):
+            inspectors.failed_tests("<!DOCTYPE a><testcase/>")
+
+    def test_timeline_uses_start_marker_not_tail(self):
+        log = """[2026-12-24T04:17:27Z] Running Playwright project 'showcase-runtime'
+[runtime] {"timestamp":"2026-12-24T06:06:48Z","phase":"deploy","event":"started"}
+INFO[2026-12-24T06:09:18Z] Step phase test failed after 2h1m52s."""
+        self.assertEqual(
+            inspectors.project_timeline(log)[
+                "seconds_from_last_project_start_to_step_failure"
+            ],
+            6711,
+        )
+        self.assertFalse(inspectors.project_timeline(log.split("[runtime]")[1]))
+
+    def test_runtime_totals_and_mean_for_log_and_jsonl(self):
+        line = '{"phase":"deploy","event":"completed","durationMs":42000}\n'
+        for log in (line * 8, ("[runtime] " + line) * 8):
+            result = inspectors.progress(log + '{"phase":')
+            self.assertEqual(
+                result["phase_totals"]["deploy"],
+                {"count": 8, "sum_ms": 336000, "mean_ms": 42000},
+            )
+            self.assertEqual(len(result["last_events"]), 6)
 
 
-class Analysis(unittest.TestCase):
-    @patch("prow.evidence", return_value={"projects": []})
-    def test_cross_job_group_and_retry(self, _):
-        rows = [FAILURE.copy(), {**FAILURE, "key": OPERATOR + "/" + BUILD}]
-        inputs, repeats = triage.plan(rows, {})
+class Investigation(unittest.TestCase):
+    def setUp(self):
+        self.reads = {
+            "F1-111111111111": {
+                "case": "F1",
+                "source_ref": "",
+                "name": "selected.log",
+                "bytes": 400,
+                "view": "text",
+            }
+        }
+        self.builds = triage.plan([FAILURE], {})
+
+    def test_plan_has_no_preselected_artifacts_and_uses_last_green(self):
+        earlier = {
+            **FAILURE,
+            "key": JOB + "/" + str(int(BUILD) - 1),
+            "start": 80,
+            "status": "SUCCESS",
+        }
+        later = {**earlier, "key": JOB + "/" + str(int(BUILD) + 1), "start": 120}
+        with patch("artifacts.download") as download, patch("prow.read") as fetch:
+            builds = triage.plan([FAILURE, earlier, later], {})
+            self.assertEqual(builds["G1"]["key"], earlier["key"])
+            self.assertEqual(builds["F1"]["last_green"], "G1")
+            self.assertEqual(
+                set(builds["F1"]),
+                {"key", "start", "end", "status", "branch", "last_green"},
+            )
+            fetch.assert_not_called()
+            download.assert_not_called()
+
+    def test_queue_rotates_unvalidated_builds(self):
+        rows = [
+            dict(FAILURE, key=JOB + "/" + str(int(BUILD) + i), start=i)
+            for i in range(triage.BATCH + 1)
+        ]
+        retry = {r["key"]: {**r, "status": "RETRY", "attempts": 1} for r in rows[:-1]}
+        builds = triage.plan(rows, retry)
+        self.assertEqual(rows[-2]["status"], "QUEUED")
+        self.assertEqual(builds["F1"]["key"], rows[-1]["key"])
+
+    @patch("prow.discover", return_value=[])
+    def test_retry_discovery(self, discover):
+        triage.collect(
+            [JOB], "", {KEY: {**FAILURE, "status": "RETRY"}, "done": FAILURE}, 0
+        )
+        self.assertEqual(discover.call_args.args[-1], {"done"})
+
+    def test_cross_job_citations_and_multiple_causes(self):
+        builds = {**self.builds, "F2": self.builds["F1"]}
+        second = "F2-222222222222"
+        reads = {**self.reads, second: {"case": "F2", "source_ref": ""}}
+        combined = dict(
+            FINDING, observations=["F1", "F2"], citations=[*self.reads, second]
+        )
+        triage.validate({"findings": [combined, FINDING]}, builds, reads)
+        with self.assertRaises(ValueError):
+            triage.validate(
+                {"findings": [dict(combined, citations=list(self.reads))]},
+                builds,
+                reads,
+            )
+
+    def test_reject_missing_unknown_or_unsafe_references(self):
+        for patch_values in [
+            {"observations": ["F9"]},
+            {"citations": []},
+            {"citations": ["F1-333333333333"]},
+            {"category": "skip"},
+            {"cause": "password=unsafe"},
+            {"extra": "invalid"},
+        ]:
+            with self.assertRaises(ValueError):
+                triage.validate(
+                    {"findings": [{**FINDING, **patch_values}]}, self.builds, self.reads
+                )
+        with self.assertRaises(ValueError):
+            triage.validate(
+                {"findings": [FINDING]},
+                self.builds,
+                {next(iter(self.reads)): {"case": "F1", "source_ref": "main"}},
+            )
+
+    def test_invalid_read_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "reads.jsonl"
+            log.write_text('{"id":"F1-111111111111","case":"F1","path":"other"}')
+            with self.assertRaises(ValueError):
+                triage.read_index(log, self.builds)
+
+    def test_unread_failures_remain_retryable(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             triage.dump(
                 folder / "batch.json",
                 {
-                    "rows": rows,
-                    "inputs": inputs,
+                    "rows": [FAILURE],
+                    "job_count": 1,
                     "history": {},
-                    "repeats": repeats,
                     "offline": False,
+                    "related_prs": False,
+                    "builds": self.builds,
                 },
             )
             triage.finish(folder)
-            retry = json.loads((folder / "state.json").read_text())
-            self.assertEqual(retry[KEY]["status"], "RETRY")
-            self.assertEqual(retry[KEY]["attempts"], 1)
-            with self.assertRaises(ValueError):
-                triage.finish(folder, {"findings": [FINDING]})
+            self.assertEqual(
+                json.loads((folder / "state.json").read_text())[KEY]["status"], "RETRY"
+            )
             triage.finish(
-                folder, {"findings": [dict(FINDING, observations=["F1", "F2"])]}
+                folder, {"findings": [dict(FINDING, category="unknown", citations=[])]}
             )
-            done = json.loads((folder / "state.json").read_text())
-            self.assertEqual(len(done), 2)
-            self.assertEqual(done[KEY]["status"], "FAILURE")
-            self.assertIn(prow.PROW + KEY, (folder / "summary.md").read_text())
-
-    def test_reject_duplicate_missing_or_unsafe_output(self):
-        for findings in (
-            [FINDING, FINDING],
-            [dict(FINDING, observations=["F9"])],
-            [dict(FINDING, category="skip")],
-            [dict(FINDING, cause="password=abc")],
-            [dict(FINDING, issue="create")],
-        ):
-            with self.assertRaises(ValueError):
-                triage.validate({"findings": findings}, {"observations": {"F1": {}}})
-
-    @patch("prow.evidence")
-    def test_exact_repeat_and_recovery(self, evidence):
-        item = {
-            "project": "showcase",
-            "status": "tests failed",
-            "test": {"error": "missing tab"},
-        }
-        sig = triage.fingerprint(item)
-        evidence.return_value = {
-            "projects": [
-                {
-                    "project": "showcase",
-                    "status": "tests failed",
-                    "tests": [item["test"]],
-                }
-            ]
-        }
-        run = {**FAILURE, "start": 90, "key": JOB + "/2", "known": {sig: FINDING}}
-        state = {run["key"]: run}
-        self.assertTrue(triage.plan([FAILURE.copy()], state)[1])
-        state[JOB + "/3"] = {"key": JOB + "/3", "start": 95, "status": "SUCCESS"}
-        self.assertFalse(triage.plan([FAILURE.copy()], state)[1])
-
-    @patch("prow.evidence", side_effect=OSError())
-    def test_error_and_overflow_are_retryable(self, _):
-        rows = [dict(FAILURE, key=JOB + "/" + str(i)) for i in range(triage.BATCH + 1)]
-        triage.plan(rows, {})
-        self.assertEqual(rows[0]["status"], "EVIDENCE_ERROR")
-        self.assertEqual(rows[-1]["status"], "QUEUED")
-
-
-class Timing(unittest.TestCase):
-    LOG = """
-[2026-12-24T04:14:25Z] Running Playwright project 'showcase' against namespace 'showcase'
-[2026-12-24T04:17:27Z] Running Playwright project 'showcase-runtime' against namespace 'showcase-runtime'
-[runtime] {"timestamp":"2026-12-24T06:06:48Z","phase":"deploy","event":"started"}
-INFO[2026-12-24T06:09:18Z] Step phase test failed after 2h1m52s.
-"""
-
-    def test_project_start_is_not_the_last_progress_record(self):
-        timeline = prow.project_timeline(self.LOG)
-        self.assertEqual(timeline["last_project"], "showcase-runtime")
-        self.assertEqual(
-            timeline["seconds_from_last_project_start_to_step_failure"], 6711
-        )
-        self.assertEqual(prow.project_timeline(self.LOG.split("[runtime]")[1]), {})
-        summary = triage.report(
-            {
-                "rows": [FAILURE],
-                "inputs": {"builds": {KEY: {"timeline": timeline}}, "observations": {}},
-                "repeats": [],
-            },
-            [],
-        )
-        self.assertIn("111m 51s", summary)
-
-    def test_aggregate_repeated_deploys_and_ignore_partial_final_event(self):
-        line = '[runtime] {"phase":"deploy","event":"completed","durationMs":42000}\n'
-        result = prow.progress("root/", line * 8 + '[runtime] {"phase":')
-        self.assertEqual(len(result["last_events"]), 6)
-        self.assertEqual(
-            result["phase_totals"]["deploy"], {"count": 8, "sum_ms": 336000}
-        )
-
-    @patch("prow.fetch", return_value="")
-    @patch("prow.listing", return_value=[])
-    def test_missing_logs_remain_retryable(self, *_):
-        rows = [FAILURE.copy()]
-        triage.plan(rows, {})
-        self.assertEqual(rows[0]["status"], "EVIDENCE_ERROR")
-
-    def test_post_step_failure_with_all_projects_green(self):
-        obs = list(
-            triage.observations(
-                {"projects": [{"project": "showcase", "status": "passed"}]}
+            self.assertEqual(
+                json.loads((folder / "state.json").read_text())[KEY]["status"], "RETRY"
             )
-        )
-        self.assertEqual(obs, [{"status": "job failed outside reported projects"}])
-
-
-class Queue(unittest.TestCase):
-    @patch("prow.evidence", return_value={"projects": []})
-    def test_unvalidated_batch_does_not_starve_queue(self, _):
-        rows = [
-            dict(FAILURE, key=JOB + "/" + str(i), start=i)
-            for i in range(triage.BATCH + 1)
-        ]
-        retry = {r["key"]: {**r, "status": "RETRY", "attempts": 1} for r in rows[:-1]}
-        inputs, _ = triage.plan(rows, retry)
-        self.assertIn(rows[-1]["key"], inputs["builds"])
-        self.assertEqual(rows[-2]["status"], "QUEUED")
-
-    @patch("prow.discover", return_value=[])
-    def test_discovery_revisits_unvalidated_work(self, discover):
-        triage.collect(
-            "pilot", "", {KEY: {**FAILURE, "status": "RETRY"}, "done": FAILURE}, 0
-        )
-        self.assertEqual(discover.call_args.args[-1], {"done"})
-
-
-class RelatedWork(unittest.TestCase):
-    BUILDS: ClassVar[dict] = {
-        KEY: {
-            "branch": "main",
-            "projects": [
-                {"project": "showcase-operator", "status": "passed"},
-                {"project": "showcase-runtime", "status": "incomplete"},
-                {
-                    "project": "showcase",
-                    "status": "tests failed",
-                    "tests": [{"spec": "e2e/auth/ldap.spec.ts"}],
-                },
-            ],
-        }
-    }
+            triage.finish(folder, {"findings": [FINDING]}, self.reads)
+            self.assertEqual(
+                json.loads((folder / "state.json").read_text())[KEY]["status"],
+                "FAILURE",
+            )
+            self.assertIn("selected.log", (folder / "summary.md").read_text())
 
     @patch("related.open_pulls")
-    def test_only_exact_same_branch_references_and_no_body_in_report(self, pulls):
+    def test_exact_reference_target_branch_with_no_pr_text(self, pulls):
         base = {
             "base": {"ref": "main"},
             "title": "untrusted",
@@ -320,26 +429,15 @@ class RelatedWork(unittest.TestCase):
         }
         pulls.return_value = [
             {**base, "number": 1},
-            {**base, "number": 2, "base": {"ref": "release-2.1"}},
-            {
-                **base,
-                "number": 3,
-                "body": "showcase-operator showcase showcase-runtime-next",
-            },
+            {**base, "number": 2, "base": {"ref": "release-9.1"}},
+            {**base, "number": 3, "body": "showcase-runtime-next"},
             {**base, "number": 4, "body": prow.PROW + KEY},
-            {**base, "number": 5, "body": "fix e2e/auth/ldap.spec.ts"},
         ]
-        result = related.lookup(self.BUILDS)
-        self.assertTrue(result["complete"])
-        self.assertEqual(
-            [(m["pr"], m["match"]) for m in result["matches"]],
-            [(1, "deployment"), (4, "Prow build"), (5, "test path")],
-        )
+        result = related.lookup(self.builds, [FINDING])
+        self.assertEqual([r["pr"] for r in result["matches"]], [1, 4])
         self.assertNotIn("untrusted", json.dumps(result))
-        self.assertIn("redhat-developer/rhdh/pull/1", " ".join(related.summary(result)))
 
-    @patch("related.open_pulls", side_effect=OSError("unavailable"))
-    def test_lookup_failure_cannot_be_mistaken_for_no_match(self, _):
-        result = related.lookup(self.BUILDS)
-        self.assertFalse(result["complete"])
+    @patch("related.open_pulls", side_effect=OSError())
+    def test_lookup_failure_is_visible(self, _):
+        result = related.lookup(self.builds, [FINDING])
         self.assertIn("incomplete", " ".join(related.summary(result)))

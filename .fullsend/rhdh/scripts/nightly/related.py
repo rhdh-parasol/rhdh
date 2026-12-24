@@ -22,22 +22,21 @@ def open_pulls():
     raise ValueError("Incomplete GitHub listing")
 
 
-def references(key, info):
-    """Use exact identifiers. A shared branch or a generic project is insufficient."""
-    yield "Prow build", key
-    for project in info["projects"]:
-        if project["status"] == "passed":
+def references(case, info, findings):
+    """Only consider exact references surfaced during this investigation."""
+    yield "Prow build", info["key"]
+    for finding in findings:
+        if case not in finding["observations"]:
             continue
-        name = project.get("project", "")
-        if name and name not in ("showcase", "showcase-operator"):
-            yield "deployment", name
-        for test in project.get("tests", []):
-            spec = test["spec"]
-            if re.fullmatch(r"[\w./-]+/[\w.-]+\.spec\.[jt]sx?", spec):
-                yield "test path", spec
+        text = " ".join(finding[k] for k in ("cause", "evidence", "next_check"))
+        for name in re.findall(r"\bshowcase-[a-z0-9-]+", text):
+            if name != "showcase-operator":
+                yield "deployment", name
+        for spec in re.findall(r"[\w./-]+/[\w.-]+[.]spec[.][jt]sx?", text):
+            yield "test path", spec
 
 
-def lookup(builds):
+def lookup(builds, findings):
     matches = []
     try:
         for pull in open_pulls():
@@ -45,14 +44,16 @@ def lookup(builds):
             if type(number) is not int or number < 1:
                 raise ValueError("Invalid pull request number")
             text = pull["title"] + "\n" + (pull["body"] or "")
-            for key, info in builds.items():
-                if info["branch"] != pull["base"]["ref"]:
+            for case, info in builds.items():
+                if not case.startswith("F") or info["branch"] != pull["base"]["ref"]:
                     continue
-                for kind, value in references(key, info):
+                for kind, value in references(case, info, findings):
                     if re.search(
                         r"(?<![\w.-])" + re.escape(value) + r"(?![\w-])", text
                     ):
-                        matches.append({"pr": number, "build": key, "match": kind})
+                        matches.append(
+                            {"pr": number, "build": info["key"], "match": kind}
+                        )
                         break
     except (ValueError, OSError, KeyError, TypeError):
         return {"complete": False, "matches": matches}

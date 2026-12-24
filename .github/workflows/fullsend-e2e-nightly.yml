@@ -7,10 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Core periodic jobs to inspect
-        type: choice
-        options: [pilot, main, release-2.1, release-1.10, all]
-        default: pilot
+        description: All active nightlies or an exact branch name
+        type: string
+        default: all
       prow_url:
         description: Optional core periodic Prow URL, overriding scope
         type: string
@@ -47,12 +46,12 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install 'jsonschema==4.26.0'
+          python3 -m pip install 'jsonschema==4.26.0' 'PyYAML==6.0.3'
           python3 -m unittest discover -s "$NIGHTLY" -v
 
   triage:
     needs: test
-    # PR smoke tests use the same two live jobs as the pilot, never its state.
+    # PR runs discover current nightlies independently of scheduled state.
     if: >-
       !cancelled() && github.repository == 'rhdh-parasol/rhdh' &&
       ((github.event_name == 'pull_request' && needs.test.result == 'success' &&
@@ -71,8 +70,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install report validator
-        run: python3 -m pip install 'jsonschema==4.26.0'
+      - name: Install inventory parser and report validator
+        run: python3 -m pip install 'jsonschema==4.26.0' 'PyYAML==6.0.3'
 
       - name: Restore most recent scheduled checkpoint
         if: github.event_name == 'schedule'
@@ -89,10 +88,11 @@ jobs:
           done
           echo "::notice::No recent checkpoint. Replaying the last 72 hours."
 
-      - name: Collect core results
+      - name: Discover active jobs and collect build metadata
         id: collect
         env:
-          SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'pilot' }}
+          SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'all' }}
+          INVENTORY_TOKEN: ${{ github.token }}
           PROW_URL: ${{ inputs.prow_url }}
         run: python3 "$NIGHTLY/triage.py" collect --related-prs --scope "$SCOPE" --url "$PROW_URL" --folder nightly
 
@@ -101,7 +101,7 @@ jobs:
         run: |
           printf '\nartifacts:\n    content: none\n' >> .fullsend/config.yaml
 
-      - name: Diagnose the batch with Fullsend
+      - name: Investigate selected builds with Fullsend
         id: diagnose
         if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
         uses: fullsend-ai/fullsend@d11de3ea0dde5aa652110b6716c19e000c426df7 # v0.57.1

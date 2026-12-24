@@ -1,18 +1,21 @@
-"""Plan, validate and report a batch of core E2E failures without forge writes."""
+"""Discover failures, provide investigation tools and verify the resulting report."""
 
 import argparse
 import csv
-import hashlib
 import html
 import json
 import os
 import re
+import shutil
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+import artifacts
+import inspectors
+import inventory
 import prow
 import related
 
@@ -29,7 +32,7 @@ def dump(path, data):
 
 
 def replay(path):
-    """Replay public metadata without fetching logs or starting the agent."""
+    """Allow structural matches for retired jobs only in offline CSV replay."""
     rows = {}
     with path.open() as stream:
         for record in csv.DictReader(stream):
@@ -47,22 +50,12 @@ def replay(path):
     return list(rows.values())
 
 
-def collect(scope, url, done, since):
+def collect(jobs, url, done, since):
     if url:
         job, build = prow.parse_url(url)
+        if job not in jobs:
+            raise ValueError("This Prow job is not an active RHDH nightly")
         return list(prow.discover(job, build, None, {}))
-    jobs = (
-        prow.PILOT
-        if scope == "pilot"
-        else [
-            j
-            for j in prow.JOBS
-            if scope == "all" or j.startswith(prow.PREFIX + scope + "-e2e-")
-        ]
-    )
-    if not jobs:
-        raise ValueError("Unknown job scope")
-
     completed = {k for k, row in done.items() if row["status"] in TERMINAL}
 
     def scan(job):
@@ -73,96 +66,129 @@ def collect(scope, url, done, since):
             rows.append({"key": job, "status": "DISCOVERY_ERROR"})
         return rows
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         return [r for group in pool.map(scan, jobs) for r in group]
 
 
-def observations(info):
-    """Keep independent assertions separate, even within one project."""
-    failures = [p for p in info["projects"] if p["status"] != "passed"]
-    for project in failures or [{"status": "job failed outside reported projects"}]:
-        context = {k: v for k, v in project.items() if k != "tests"}
-        for test in project.get("tests") or [None]:
-            yield {**context, **({"test": test} if test else {})}
+def metadata(row):
+    job, build = prow.parse_url(prow.PROW + row["key"])
+    return {
+        "key": job + "/" + build,
+        "branch": prow.NIGHTLY.fullmatch(job)["branch"],
+        "start": row["start"],
+        "end": row.get("end"),
+        "status": row["status"],
+    }
 
 
-def fingerprint(observation):
-    # Generic timeouts and incomplete runs need fresh investigation.
-    test = observation.get("test")
-    if not test or not test["error"] or test["error"] == "[redacted]":
-        return None
-    return hashlib.sha256(json.dumps(observation, sort_keys=True).encode()).hexdigest()
-
-
-def plan(rows, history, *, offline=False):
-    inputs = {"builds": {}, "observations": {}}
-    repeats = []
-    if offline:
-        return inputs, repeats
+def plan(rows, history):
+    """Never read artifact bodies or choose a failure category in discovery."""
+    builds = {}
     failures = sorted(
         (r for r in rows if r["status"] in FAILURES),
         key=lambda r: (history.get(r["key"], {}).get("attempts", 0), r["start"]),
     )
-    previous = {}
-    for run in sorted(history.values(), key=lambda r: r["start"]):
-        for signature, finding in run.get("known", {}).items():
-            previous[(run["key"].split("/")[0], signature)] = (run, finding)
     for row in failures[BATCH:]:
         row["status"] = "QUEUED"
-    for row in failures[:BATCH]:
-        key = row["key"]
-        job = key.split("/")[0]
-        try:
-            info = prow.evidence(row)
-        except (ValueError, OSError, KeyError, TypeError):
-            row["status"] = "EVIDENCE_ERROR"
-            continue
-        if info.get("evidence_gap"):
-            # Preserve the terminal Prow failure without asking the model to guess.
-            row["evidence_gap"] = info["evidence_gap"]
-            continue
-        info["last_green"] = max(
+    for i, row in enumerate(failures[:BATCH], 1):
+        case = f"F{i}"
+        builds[case] = metadata(row)
+        job = row["key"].split("/")[0]
+        green = max(
             (
-                r["start"]
-                for r in list(history.values()) + rows
+                r
+                for r in [*history.values(), *rows]
                 if r["key"].split("/")[0] == job
                 and r["status"] == "SUCCESS"
                 and r["start"] < row["start"]
             ),
+            key=lambda r: r["start"],
             default=None,
         )
-        inputs["builds"][key] = info
-        for item in observations(info):
-            sig = fingerprint(item)
-            cached = previous.get((job, sig))
-            if cached and (info["last_green"] or 0) < cached[0]["start"] < row["start"]:
-                repeats.append(
-                    {"key": key, "previous": cached[0]["key"], "finding": cached[1]}
-                )
-                row.setdefault("known", {})[sig] = cached[1]
-                continue
-            obs_id = f"F{len(inputs['observations']) + 1}"
-            inputs["observations"][obs_id] = {"key": key, **item}
-    return inputs, repeats
+        if green:
+            builds[f"G{i}"] = metadata(green)
+            builds[case]["last_green"] = f"G{i}"
+    return builds
 
 
-def validate(result, inputs):
+def prepare(folder, builds):
+    target = folder / "target"
+    dump(target / "evidence.json", {"builds": builds})
+    for name in ("artifacts.py", "inspectors.py"):
+        shutil.copyfile(Path(__file__).with_name(name), target / name)
+
+
+def read_index(log, builds):
+    """Validate sandbox read records. Only selected fields enter the public report."""
+    index = {}
+    if not log.exists():
+        return index
+    if log.stat().st_size > 512_000:
+        raise ValueError("Read index too large")
+    for line in log.read_text().splitlines():
+        item = json.loads(line)
+        code = item.pop("id")
+        if code != artifacts.receipt_id(item) or item["case"] not in builds:
+            raise ValueError("Invalid read ID")
+        path = artifacts.relative(item["path"])
+        if item["member"]:
+            artifacts.relative(item["member"])
+        ref = item["ref"]
+        if (
+            ref
+            and ref != builds[item["case"]]["branch"]
+            and not re.fullmatch("[0-9a-f]{40}", ref)
+        ):
+            raise ValueError("Invalid source revision")
+        if (
+            item["view"] not in artifacts.VIEWS
+            or type(item["bytes"]) is not int
+            or not 0 <= item["bytes"] <= 2 * artifacts.LIMIT
+        ):
+            raise ValueError("Invalid read metadata")
+        name = path.split("/")[-1]
+        if not re.fullmatch(
+            r"[a-zA-Z0-9_.-]{1,100}", name
+        ) or inspectors.SENSITIVE.search(name):
+            name = "artifact"
+        index[code] = {
+            "case": item["case"],
+            "name": name,
+            "bytes": item["bytes"],
+            "view": item["view"],
+            "source_ref": ref,
+        }
+    return index
+
+
+def validate(result, builds, reads):
     from jsonschema import Draft202012Validator
 
     errors = Draft202012Validator(json.loads(SCHEMA.read_text())).iter_errors(result)
     if next(errors, None):
         raise ValueError("Fullsend output failed schema validation")
-    ids = []
+    required = {case for case in builds if case.startswith("F")}
+    covered = set()
     for finding in result["findings"]:
-        ids.extend(finding["observations"])
+        affected = set(finding["observations"])
+        covered.update(affected)
+        cited = set(finding["citations"])
+        if not cited.issubset(reads):
+            raise ValueError("Agent referenced a read outside this run")
+        inspected = {reads[c]["case"] for c in cited if not reads[c]["source_ref"]}
+        if finding["category"] != "unknown" and not affected.issubset(inspected):
+            raise ValueError(
+                "A diagnosis requires artifact evidence for each affected build"
+            )
         for field in ("cause", "evidence", "next_check"):
             value = finding[field]
-            if prow.SENSITIVE.search(value) or re.search(
+            if inspectors.SENSITIVE.search(value) or re.search(
                 r"https?://|[\x00-\x1f]", value
             ):
                 raise ValueError("Unsafe content in agent output")
-    if Counter(ids) != Counter(inputs["observations"].keys()):
-        raise ValueError("Each observation must be covered exactly once")
+    # Independent causes in the same build may share an F number.
+    if covered != required:
+        raise ValueError("Each failed build must be accounted for")
 
 
 def link(key):
@@ -175,48 +201,23 @@ def safe(text):
     )
 
 
-def project_summary(info):
-    parts = []
-    for project in info.get("projects", []):
-        name = project.get("project", "reporting")
-        status = project["status"]
-        if project.get("count") is not None:
-            status += f" ({project['count']})"
-        if project.get("omitted_tests"):
-            status += f", {project['omitted_tests']} beyond sample"
-        parts.append(f"{name} {status}")
-    return ", ".join(parts)
-
-
-def sources(inputs):
-    """Expose only a runner-built index. Raw evidence never goes in the report."""
-    return {
-        obs_id: {
-            "build": item["key"],
-            "project": item.get("project"),
-            "status": item["status"],
-        }
-        for obs_id, item in inputs["observations"].items()
-    }
-
-
-def report(batch, findings):
+def report(batch, findings, reads, matches):
     rows = batch["rows"]
+    builds = batch["builds"]
     counts = Counter(r["status"] for r in rows)
-    inputs = batch["inputs"]
     lines = [
         "## RHDH nightly E2E triage",
         "",
+        f"Jobs in scope {batch['job_count']} · Findings {len(findings)} · Selected reads {len(reads)}",
+        "",
         " · ".join(f"{k} {v}" for k, v in sorted(counts.items()))
         or "No new builds in this window.",
-        "",
-        f"Fullsend findings: {len(findings)} · Repeated observations: {len(batch['repeats'])}",
     ]
-    if inputs["observations"] and not findings:
+    if builds and not findings:
         lines.extend(
             [
                 "",
-                "**No validated analysis.** The affected builds remain eligible for retry.",
+                "**No validated analysis.** These failures remain eligible for investigation.",
             ]
         )
     for finding in findings:
@@ -231,89 +232,68 @@ def report(batch, findings):
                 safe(finding["evidence"]),
                 "",
                 "**Next check** — " + safe(finding["next_check"]),
+                "",
+                "**Reads** — "
+                + (", ".join(finding["citations"]) or "No usable evidence"),
             ]
         )
-    lines.extend(related.summary(batch.get("related")))
-    for repeat in batch["repeats"]:
-        lines.append(
-            f"- {link(repeat['key'])} repeats {link(repeat['previous'])} — "
-            + safe(repeat["finding"]["cause"])
+    lines.extend(related.summary(matches))
+    if reads:
+        lines.extend(
+            [
+                "",
+                "### Selected evidence",
+                "",
+                "| Citation | File | View | Bytes read |",
+                "|---|---|---|---:|",
+            ]
         )
-    if rows:
-        lines += [
-            "",
-            "### Build evidence",
-            "",
-            "| Observations | Prow build | Result | Projects |",
-            "|---|---|---|---|",
-        ]
-    for row in rows:
-        key = row["key"]
-        ids = [i for i, item in inputs["observations"].items() if item["key"] == key]
-        build = link(key) if "/" in key else key
-        details = row.get("evidence_gap") or project_summary(
-            inputs["builds"].get(key, {})
-        )
-        lines.append(
-            f"| {', '.join(ids) or '—'} | {build} | {row['status']} | {details or '—'} |"
-        )
-    times = [
-        (key, info["timeline"])
-        for key, info in inputs["builds"].items()
-        if info.get("timeline", {}).get("last_project")
-    ]
-    if times:
-        lines += [
-            "",
-            "### Measured step timings",
-            "",
-            "The interval includes any work between the last project start and the test step failure.",
-            "",
-            "| Build log | Last project | Start UTC | Step failed UTC | Interval |",
-            "|---|---|---|---|---|",
-        ]
-        for key, timeline in times:
-            m, s = divmod(
-                timeline["seconds_from_last_project_start_to_step_failure"], 60
-            )
-            url = f"{prow.GCS}/{prow.BUCKET}/logs/{key}/build-log.txt"
+        for code, item in reads.items():
+            ref = " at " + item["source_ref"] if item["source_ref"] else ""
             lines.append(
-                f"| [{key.split('/')[-1]}]({url}) | {timeline['last_project']} | "
-                f"{timeline['starts'][-1]['started']} | {timeline['step_failed']} | {m}m {s}s |"
+                f"| {code} | {safe(item['name'] + ref)} | {item['view']} | {item['bytes']} |"
             )
+    if builds:
+        lines.extend(["", "### Investigation scope", ""])
+        for case, build in builds.items():
+            lines.append(f"- {case} · {link(build['key'])} · {build['status']}")
+    if rows:
+        lines.extend(
+            ["", "### Discovery", "", "| Job or build | Status |", "|---|---|"]
+        )
+        for row in rows:
+            key = row["key"]
+            lines.append(f"| {link(key) if '/' in key else key} | {row['status']} |")
     return "\n".join(lines) + "\n"
 
 
-def finish(folder, result=None):
+def finish(folder, result=None, reads=None):
     batch = json.loads((folder / "batch.json").read_text())
-    inputs, history = batch["inputs"], batch["history"]
+    builds, history = batch["builds"], batch["history"]
     findings = []
+    reads = reads or {}
+    matches = None
     if result is not None:
-        validate(result, inputs)
+        validate(result, builds, reads)
         findings = result["findings"]
-    known = {}
-    for finding in findings:
-        for obs_id in finding["observations"]:
-            item = inputs["observations"][obs_id].copy()
-            key = item.pop("key")
-            sig = fingerprint(item)
-            if (
-                sig
-                and finding["confidence"] != "low"
-                and finding["category"] != "unknown"
-            ):
-                known.setdefault(key, {})[sig] = {
-                    k: finding[k] for k in ("cause", "category", "next_check")
-                }
-    waiting = (
-        {o["key"] for o in inputs["observations"].values()} if not findings else set()
-    )
+        if batch["related_prs"]:
+            matches = related.lookup(builds, findings)
+    unresolved = {
+        case
+        for finding in findings
+        if not finding["citations"]
+        for case in finding["observations"]
+    }
+    waiting = {
+        b["key"]
+        for case, b in builds.items()
+        if case.startswith("F") and (not findings or case in unresolved)
+    }
     for row in batch["rows"]:
         key = row["key"]
         if batch["offline"]:
             continue
-        if key in waiting or row["status"] == "EVIDENCE_ERROR":
-            # One unavailable artifact or rejected batch must not block newer work.
+        if key in waiting:
             history[key] = {
                 "key": key,
                 "status": "RETRY",
@@ -321,36 +301,32 @@ def finish(folder, result=None):
                 "attempts": history.get(key, {}).get("attempts", 0) + 1,
             }
         elif row["status"] in TERMINAL:
-            row.setdefault("known", {}).update(known.get(key, {}))
             history[key] = row
-    dump(folder / "state.json", history)
+    if not batch["offline"]:
+        dump(folder / "state.json", history)
     dump(
         folder / "report.json",
         {
             "runs": batch["rows"],
+            "job_count": batch["job_count"],
+            "builds": builds,
             "findings": findings,
-            "sources": sources(inputs),
-            "timelines": {
-                key: info["timeline"]
-                for key, info in inputs["builds"].items()
-                if info.get("timeline")
-            },
-            "repeats": batch["repeats"],
-            "related": batch.get("related"),
+            "reads": reads,
+            "related": matches,
         },
     )
-    (folder / "summary.md").write_text(report(batch, findings))
+    (folder / "summary.md").write_text(report(batch, findings, reads, matches))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["collect", "finish"])
     parser.add_argument("--folder", type=Path, required=True)
-    parser.add_argument("--scope", default="pilot")
+    parser.add_argument("--scope", default="all")
     parser.add_argument("--url", default="")
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--related-prs", action="store_true")
-    parser.add_argument("--output", type=Path, help="Fullsend run output root")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     folder = args.folder
     if args.command == "finish":
@@ -358,9 +334,10 @@ def main():
         if not files:
             raise ValueError("Fullsend produced no findings")
         last = max(files, key=lambda f: int(f.parents[1].name.split("-")[-1]))
-        finish(folder, json.loads(last.read_text()))
+        builds = json.loads((folder / "batch.json").read_text())["builds"]
+        reads = read_index(last.with_name("reads.jsonl"), builds)
+        finish(folder, json.loads(last.read_text()), reads)
         return
-
     state = folder / "state.json"
     history = (
         json.loads(state.read_text())
@@ -368,32 +345,31 @@ def main():
         else {}
     )
     history = {k: v for k, v in history.items() if v["start"] > time.time() - 30 * DAY}
-    rows = (
-        replay(args.replay)
-        if args.replay
-        else collect(args.scope, args.url, history, time.time() - 3 * DAY)
-    )
-    inputs, repeats = plan(rows, history, offline=bool(args.replay))
+    if args.replay:
+        rows = replay(args.replay)
+        jobs = {r["key"].split("/")[0] for r in rows}
+        builds = {}
+    else:
+        jobs = inventory.active_jobs("all" if args.url else args.scope)
+        rows = collect(jobs, args.url, history, time.time() - 3 * DAY)
+        builds = plan(rows, history)
     dump(
         folder / "batch.json",
         {
             "history": history,
             "rows": rows,
-            "inputs": inputs,
-            "repeats": repeats,
+            "builds": builds,
+            "job_count": 1 if args.url and not args.replay else len(jobs),
             "offline": bool(args.replay),
-            "related": related.lookup(inputs["builds"])
-            if args.related_prs and inputs["builds"]
-            else None,
+            "related_prs": args.related_prs,
         },
     )
-    dump(folder / "target" / "evidence.json", inputs)
-    # Always leave a usable report, even if the model or validation fails.
+    prepare(folder, builds)
     finish(folder)
-    print(dict(Counter(r["status"] for r in rows)))
+    print(f"{len(jobs)} jobs discovered", dict(Counter(r["status"] for r in rows)))
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"analyze={str(bool(inputs['observations'])).lower()}", file=out)
+            print(f"analyze={str(bool(builds)).lower()}", file=out)
             print(
                 f"errors={sum(r['status'].endswith('_ERROR') or r['status'] == 'MISSING_START' for r in rows)}",
                 file=out,

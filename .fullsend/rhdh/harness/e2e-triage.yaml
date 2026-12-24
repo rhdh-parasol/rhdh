@@ -1,4 +1,4 @@
-# The dedicated nightly workflow supplies evidence. No Fullsend event trigger.
+# The dedicated nightly workflow supplies build metadata. No Fullsend event trigger.
 agent: rhdh/agents/e2e-triage.md
 role: triage
 slug: rhdh-e2e-triage
@@ -6,11 +6,15 @@ model: claude-sonnet-5-5
 image: ghcr.io/fullsend-ai/fullsend-code:0.57.1
 policy: rhdh/policies/e2e-triage.yaml
 input_source: external
+security:
+  sandbox_hooks:
+    ssrf_egress_allowlist: "storage.googleapis.com:443,raw.githubusercontent.com:443"
 timeout_minutes: 20
 validation_loop:
   schema: rhdh/schemas/e2e-triage.schema.json
   script: rhdh/scripts/nightly/validate.sh
   max_iterations: 2
+  feedback_mode: append
 host_files:
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json

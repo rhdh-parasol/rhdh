@@ -24,3 +24,19 @@ network_policies:
       - path: "**/claude"
       - path: "**/claude.exe"
       - path: "**/node"
+
+  public_evidence:
+    name: public-evidence
+    endpoints:
+      - host: "storage.googleapis.com"
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: "raw.githubusercontent.com"
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: "**/curl"

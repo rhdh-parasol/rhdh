@@ -97,96 +97,102 @@ Or pass `bases=release-2.1,release-2.2` on `workflow_dispatch`.
 ## Nightly E2E triage on Parasol
 
 [Fullsend nightly E2E triage](../.github/workflows/fullsend-e2e-nightly.yml)
-reads public OpenShift CI artifacts for core. It runs only in
-`rhdh-parasol/rhdh`. Prow still schedules the tests. No workflow step files
-issues, edits tests, comments, sends Slack messages or reruns a cluster job.
+runs in `rhdh-parasol/rhdh`. Prow schedules the tests. This workflow reads
+public results and produces a report for CI medics. It does not create
+tickets, post messages, edit tests, or trigger cluster jobs.
 
-### Try it
+### Run and review
 
-1. On a same-repository human PR changing this workflow or its agent, the
-   `test` job runs the offline suite. The `triage` job then exercises the live
-   pilot against the last 72 hours of main OCP Helm and Operator results.
-   Fork PRs run the offline suite only.
-2. Once on main, use **Actions → Fullsend nightly E2E triage → Run workflow**.
-   Start with `dry_run` enabled to inspect the build and project summary.
-   Select the pilot, one branch, or all 58 jobs. Alternatively paste an exact
-   core periodic URL from Prow to replay one build, even outside the window.
-3. Clear `dry_run` to run the agent on failures. Inspect the job summary and
-   download `nightly-triage` for Markdown and JSON. Check the observed phase,
-   supporting evidence and next check against the linked Prow runs before
-   acting. Treat a proposed test fix as a lead for the CI medic. Use the
-   normal RHIDP process for tracking. A build can have several causes.
+- Pull requests touching the agent or workflow run offline tests. For a
+  same-repository PR by a user, the tests are followed by one live batch.
+- After merge, open **Actions → Fullsend nightly E2E triage → Run workflow**.
+  Use `all` or an exact active branch name. A full Prow URL overrides the
+  branch and lookback window. The job must still be active. The default
+  manual dry run stops after metadata discovery. Clear `dry_run` for Fullsend.
+- Scheduled discovery runs at 17 and 47 minutes past each hour from
+  00:17 to 16:47 UTC weekdays, plus 21:17 UTC daily. The default scope is
+  **all active branches**. Set the repository variable `E2E_TRIAGE_SCOPE`
+  to an exact active branch to narrow it or `off` to suspend the schedule.
+- Check the job summary and the `nightly-triage` Markdown and JSON artifact.
+  Each F number identifies a failed build. A G number identifies an optional
+  earlier successful build of the same job. Findings cite selected evidence
+  by read ID. The read index includes file basenames, views, source references
+  and byte counts. Ranges can overlap. Check the linked Prow build before
+  acting. Open PR matches are leads for review.
 
-Scheduled checks run at 17 and 47 minutes past the hour from 00:17 through
-16:47 UTC on weekdays, plus 21:17 daily. Set the repository variable
-`E2E_TRIAGE_SCOPE` to `pilot` (default), `main`, `release-2.1`, `release-1.10`,
-`all`, or `off` to suspend the schedule. PR and manual runs are independent
-of scheduled state.
+### Discovery
 
-### How it works
+Each run resolves an inventory from the current
+[OpenShift CI job directory](https://github.com/openshift/release/tree/master/ci-operator/jobs/redhat-developer/rhdh).
+The runner reads the exact Git blobs from a single directory listing.
+It selects scheduled E2E nightlies with matching RHDH repository and
+branch references. New releases and job removals follow the CI definitions.
+An unavailable inventory fails discovery. New jobs without a run appear
+as `NO_BUILDS`.
 
-The collector reads paginated GCS listings and individual completion records.
-A failed Prow step can have passing tests. Inspect the build log and each
-deployment's reporting files before JUnit. A timeout can leave a provisional
-failure with count N/A. When Prow explicitly removes a log and no deployment
-results remain, the report preserves the failure, marks its cause unknown
-and skips inference for that build. The collector also samples runtime
-progress if present.
-The report links each observation to the build and shows the measured
-interval between the last Playwright project start and the failed test
-step when both timestamps exist. Runtime events can be concurrent and
-record repeated deployments. Their last timestamps are not project starts.
-The collector samples up to twelve failed JUnit test cases per deployment
-and reports omissions. It caps analysis at six builds, prioritizing builds
-with the fewest attempts and then the oldest start time. Other failures
-are listed as queued and picked up by later scheduled runs within the window.
-Manually replay older builds by URL.
+The runner reads Prow listings, `started.json` and `finished.json` over the
+last 72 hours. It gives the agent only the build identities, timing and status
+metadata and the helper. A batch contains up to six failures, prioritizing
+fewer attempts and then older builds. Pending and queued builds are revisited
+in the window. Scheduled runs alone restore and publish the `nightly-state`
+checkpoint. Completed builds are remembered for 30 days. Losing state can
+cause a 72-hour replay. Rejected analyses and failures without any cited
+reads remain eligible for retry. Each new failed build gets its own review
+even when an earlier failure looks similar.
 
-For builds selected for analysis the runner also checks open public core
-PRs targeting the same branch. It looks for exact build references, test
-paths and specific deployment names in PR titles and descriptions. An
-exact match is a lead for a medic to verify. A GitHub error is reported
-as an incomplete lookup. The runner keeps PR text out of the model,
-artifacts and checkpoint. Only PR numbers, matched builds and reference
-types appear in the reports.
+### How the agent investigates
 
-A single Fullsend batch compares the new observations. The direct pinned
-action accepts a prepared evidence directory without a GitHub trigger issue.
-The sandbox receives filtered evidence and Vertex access, with no forge
-provider or Jira credentials. Uses the same Vertex settings as the CVE
-workflow. Automatic Fullsend transcript uploads are disabled for this run.
-The runner validates schema and exact observation coverage before rendering.
-Raw logs, JUnit, progress data and the evidence directory stay on the runner.
+The agent chooses which evidence to examine, how to compare builds and when
+to stop. There is no required layout under the Prow build prefix.
+The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.py)
+lists one directory or searches one page of object metadata recursively.
+Both operations read names and sizes only. Content reads select exact files
+and byte ranges. The optional text, JUnit, timing, image and ZIP views operate
+on agent selections. ZIP browsing uses the directory and requested member
+ranges. Images stay in private temporary storage for the agent's Read tool.
+Source lookups read public RHDH files at a specified commit or branch tip.
+A branch tip may differ from the revision under test.
 
-Scheduled runs restore the latest available `nightly-state` artifact and
-remember terminal builds by job and ID for 30 days. An exact repeated test
-failure in the same job can reuse a previous finding until the next green
-build. Missing checkpoints cause a 72-hour replay. Pending, failed collection
-and unvalidated findings are retried within the window. Check the summary
-even if the workflow fails. The fallback summary shows the affected builds.
+The helper caches selections within the batch, limits individual reads to
+4 MiB, and budgets 48 MiB and 140 cached requests across the investigation.
+An unavailable or redacted artifact is a gap in the evidence. A diagnosis
+requires a build artifact citation for every affected F. Multiple causes
+may share an F. The runner checks the schema, coverage and citation IDs
+against the helper's read index. These checks cannot establish whether
+the interpretation is correct. The runner also looks for exact build,
+deployment and spec references in open core PRs on the affected branch.
+PR descriptions stay outside the agent. Transcript uploads are disabled.
+Only reports and scheduled state are published as workflow artifacts.
 
 ### Local checks
 
-Use Python 3.10+ with `jsonschema` installed for validation.
+Use Python 3.10+ with `PyYAML` and `jsonschema`, plus `curl` for the helper.
+Choose a fresh directory for independent experiments.
 
 ```bash
 dir=.fullsend/rhdh/scripts/nightly
 python3 -m unittest discover -s "$dir" -v
 fullsend lint e2e-triage --offline --strict --forge github
-python3 "$dir/triage.py" collect --related-prs --scope pilot --folder /tmp/rhdh-nightly
+out=$(mktemp -d)
+python3 "$dir/triage.py" collect --scope all --folder "$out"
+cat "$out/target/evidence.json"
 ```
 
-For offline timing data, add `--replay builds.csv` with columns `prow_url`,
-`start_utc` (ISO UTC seconds) and `prow` (terminal result). This mode checks
-build identities and totals without fetching evidence or invoking a model.
-Use a fresh output directory for each independent experiment.
-
-The [approved job names](../.fullsend/rhdh/scripts/nightly/jobs.txt) come
-from [OpenShift CI periodics](https://github.com/openshift/release/tree/393953e6bb1079d65707cf7899d685dcbf22eeb7/ci-operator/jobs/redhat-developer/rhdh).
-Refresh them when a branch or job changes. From an openshift/release checkout
-run the following and review the diff and scope choices.
+If the batch has an F1, try any of the following selections. Replace
+the file and folder arguments with paths from the listing.
 
 ```bash
-yq -r '.periodics[] | select(.name | test("-e2e-.*-nightly$")) | .name' \
-  ci-operator/jobs/redhat-developer/rhdh/*-periodics.yaml | sort -u
+helper="$out/target/artifacts.py"
+python3 "$helper" ls F1
+python3 "$helper" ls F1 artifacts
+python3 "$helper" find F1 artifacts --match .png --page 1
+python3 "$helper" read F1 build-log.txt --tail --bytes 32000
+python3 "$helper" read F1 build-log.txt --view timing --bytes 2000000
+python3 "$helper" source F1 e2e-tests/playwright.config.ts
 ```
+
+Use `--page` for the next metadata page and `--skip` for additional matches
+within a page. The first page alone cannot establish that a file is absent.
+For offline metadata replay, add `--replay builds.csv` with columns
+`prow_url`, `start_utc` (ISO UTC seconds) and `prow` (terminal result).
+Offline replay accepts historical job names and makes no network requests.
