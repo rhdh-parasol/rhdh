@@ -59,15 +59,25 @@ def download(url, limit, span=None):
         "1",
         "--max-filesize",
         str(limit),
+        "--write-out",
+        "%{http_code}",
     ]
     if span:
         args.extend(["--range", span])
     data = subprocess.run(
         [*args, url], check=True, capture_output=True, timeout=60
     ).stdout
-    if len(data) > limit:
-        raise ValueError("Response exceeds requested size")
-    return data
+    body, status = data[:-3], data[-3:]
+    if len(body) > limit or status not in (b"200", b"206"):
+        raise ValueError("Unexpected HTTP response")
+    return body, status == b"206"
+
+
+def portion(body, span):
+    if not span:
+        return body
+    start, end = span.split("-")
+    return body[int(start) : int(end) + 1] if start else body[-int(end) :]
 
 
 class Browser:
@@ -81,21 +91,26 @@ class Browser:
         output.mkdir(parents=True, exist_ok=True)
 
     def request(self, url, limit, span=None):
-        # Cache includes range and job prefix. Never reuse bytes across builds.
-        path = self.cache / digest(url + "#" + str(span))
-        if path.is_file():
-            return path.read_bytes()
+        # GCS can decompress an object transparently and ignore Range. Cache a
+        # bounded HTTP 200 once, then slice it locally. Only 206 is already sliced.
+        whole = self.cache / digest(url + "#whole")
+        if whole.is_file():
+            return portion(whole.read_bytes(), span)
+        part = self.cache / digest(url + "#" + str(span))
+        if part.is_file():
+            return part.read_bytes()
         existing = list(self.cache.iterdir())
-        if (
-            len(existing) >= MAX_REQUESTS
-            or sum(p.stat().st_size for p in existing) + limit > BUDGET
-        ):
+        available = BUDGET - sum(p.stat().st_size for p in existing)
+        if len(existing) >= MAX_REQUESTS or available < limit:
             raise ValueError("Investigation transfer budget exhausted")
-        data = download(url, limit, span)
+        cap = min(available, LIMIT) if span else limit
+        data, partial = download(url, cap, span)
+        if partial and (not span or len(data) > limit):
+            raise ValueError("Invalid range response")
         with tempfile.NamedTemporaryFile(dir=self.cache, delete=False) as tmp:
             tmp.write(data)
-        Path(tmp.name).replace(path)
-        return data
+        Path(tmp.name).replace(part if partial else whole)
+        return data if partial else portion(data, span)
 
     def list(self, folder="", recursive=False, match="", page=1, skip=0):
         """One page of object metadata. Page tokens remain local to this helper."""
@@ -306,7 +321,7 @@ def main():
     cli.add_argument(
         "--skip", type=int, default=0, help="Skip matches in this page or view"
     )
-    cli.add_argument("--bytes", type=int, default=64000)
+    cli.add_argument("--bytes", type=int)
     start = cli.add_mutually_exclusive_group()
     start.add_argument("--offset", type=int, default=0)
     start.add_argument("--tail", action="store_true")
@@ -316,6 +331,8 @@ def main():
     )
     cli.add_argument("--revision", default="", help="Optional tested commit for source")
     args = cli.parse_args()
+    if args.bytes is None:
+        args.bytes = 64000 if args.view == "text" else LIMIT
     target = Path(__file__).resolve().parent
     cases = json.loads((target / "evidence.json").read_text())["builds"]
     if args.case not in cases or args.skip < 0 or not 1 <= args.page <= 100:
@@ -341,6 +358,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            f"Read failed (curl {exc.returncode}). Check exact path or select a different range. The transfer cap is 4 MiB."
+        ) from None
     except (
         OSError,
         ValueError,

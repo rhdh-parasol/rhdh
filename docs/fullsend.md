@@ -117,7 +117,7 @@ tickets, post messages, edit tests, or trigger cluster jobs.
   Each F number identifies a failed build. A G number identifies an optional
   earlier successful build of the same job. Findings cite selected evidence
   by read ID. The read index includes file basenames, views, source references
-  and byte counts. Ranges can overlap. Check the linked Prow build before
+  and selected byte counts. Ranges can overlap. Check the linked Prow build before
   acting. Open PR matches are leads for review.
 
 ### Discovery
@@ -147,7 +147,9 @@ to stop. There is no required layout under the Prow build prefix.
 The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.py)
 lists one directory or searches one page of object metadata recursively.
 Both operations read names and sizes only. Content reads select exact files
-and byte ranges. The optional text, JUnit, timing, image and ZIP views operate
+and byte ranges. A server may decompress a file and ignore the requested
+range. The helper then caches the bounded response and returns only the
+requested slice. The optional text, JUnit, timing, image and ZIP views operate
 on agent selections. ZIP browsing uses the directory and requested member
 ranges. Images stay in private temporary storage for the agent's Read tool.
 Source lookups read public RHDH files at a specified commit or branch tip.

@@ -167,17 +167,20 @@ class Browsing(unittest.TestCase):
         root = self.browser.root
         name = "unknown/step/nested/report.txt"
         fetch.side_effect = [
-            json.dumps(
-                {
-                    "prefixes": [root + "unknown/"],
-                    "items": [
-                        {"name": root + "huge.zip", "size": "8000000000"},
-                        {"name": "other/root/ignore", "size": "4"},
-                    ],
-                }
-            ).encode(),
-            b'{"nextPageToken":"go"}',
-            json.dumps({"items": [{"name": root + name, "size": "3"}]}).encode(),
+            (body, False)
+            for body in [
+                json.dumps(
+                    {
+                        "prefixes": [root + "unknown/"],
+                        "items": [
+                            {"name": root + "huge.zip", "size": "8000000000"},
+                            {"name": "other/root/ignore", "size": "4"},
+                        ],
+                    }
+                ).encode(),
+                b'{"nextPageToken":"go"}',
+                json.dumps({"items": [{"name": root + name, "size": "3"}]}).encode(),
+            ]
         ]
         self.assertEqual(self.browser.list()["objects"][1]["bytes"], 8_000_000_000)
         self.assertEqual(self.browser.list()["objects"][0]["path"], "unknown/")
@@ -192,7 +195,7 @@ class Browsing(unittest.TestCase):
         )
         self.assertFalse((self.base / "out" / "reads.jsonl").exists())
 
-    @patch("artifacts.download", return_value=b"public\npassword=secret\n")
+    @patch("artifacts.download", return_value=(b"public\npassword=secret\n", False))
     def test_bounded_selection_redaction_and_citation(self, fetch):
         result = self.browser.open(selection(tail=True))
         self.browser.open(selection(tail=True))
@@ -202,6 +205,31 @@ class Browsing(unittest.TestCase):
         reads = triage.read_index(self.base / "out" / "reads.jsonl", {"F1": FAILURE})
         self.assertEqual(reads[result["cite"]]["name"], "build.log")
         self.assertNotIn("public", json.dumps(reads))
+
+    @patch("artifacts.subprocess.run")
+    def test_server_ignores_range_on_transcoded_log(self, run):
+        run.return_value.stdout = b"header-middle-final200"
+        self.assertEqual(
+            self.browser.request("https://example.org/log", 5, "-5"), b"final"
+        )
+        self.assertEqual(
+            self.browser.request("https://example.org/log", 6, "7-12"), b"middle"
+        )
+        self.assertEqual(
+            self.browser.request("https://example.org/log", 3, "0-2"), b"hea"
+        )
+        self.assertEqual(run.call_count, 1)
+
+    @patch("artifacts.subprocess.run")
+    def test_partial_content_already_sliced(self, run):
+        run.return_value.stdout = b"part206"
+        self.assertEqual(
+            self.browser.request("https://example.org/log", 4, "512-515"), b"part"
+        )
+        self.assertEqual(
+            self.browser.request("https://example.org/log", 4, "516-519"), b"part"
+        )
+        self.assertEqual(run.call_count, 2)
 
     @patch("artifacts.download")
     def test_bad_paths_and_sizes_do_not_request(self, fetch):
@@ -222,7 +250,7 @@ class Browsing(unittest.TestCase):
             self.browser.open(selection(action="source", revision="../other"))
         fetch.assert_not_called()
 
-    @patch("artifacts.download", return_value=b"const value=42;")
+    @patch("artifacts.download", return_value=(b"const value=42;", False))
     def test_read_source_at_explicit_revision(self, fetch):
         self.browser.open(selection("a/b.ts", action="source", revision="d" * 40))
         self.assertEqual(
@@ -239,9 +267,9 @@ class Browsing(unittest.TestCase):
 
         def ranged(url, limit, span):
             if span is None:
-                return json.dumps({"size": len(data)}).encode()
+                return json.dumps({"size": len(data)}).encode(), False
             start, end = map(int, span.split("-"))
-            return data[start : end + 1]
+            return data[start : end + 1], True
 
         fetch.side_effect = ranged
         index = self.browser.open(selection("trace.zip", view="zip"))
@@ -252,7 +280,7 @@ class Browsing(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.browser.open(selection("trace.zip", member="../unsafe"))
 
-    @patch("artifacts.download", return_value=b"\x89PNG\r\n\x1a\nexample")
+    @patch("artifacts.download", return_value=(b"\x89PNG\r\n\x1a\nexample", False))
     def test_image_stays_in_private_cache(self, _):
         image = self.browser.open(selection("screenshot.png", view="image"))
         self.assertEqual(
@@ -262,7 +290,7 @@ class Browsing(unittest.TestCase):
             [p.name for p in (self.base / "out").iterdir()], ["reads.jsonl"]
         )
 
-    @patch("artifacts.download", return_value=artifacts.REMOVED)
+    @patch("artifacts.download", return_value=(artifacts.REMOVED, False))
     def test_removed_image_is_a_notice(self, _):
         result = self.browser.open(selection("removed.png", view="image"))
         self.assertIn("removed", result["content"])

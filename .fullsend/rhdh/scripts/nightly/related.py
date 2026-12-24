@@ -1,8 +1,9 @@
 """Identify public pull requests worth checking, without sharing their text."""
 
 import json
+import os
 import re
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 REPO = "redhat-developer/rhdh"
 API = f"https://api.github.com/repos/{REPO}/pulls?state=open&per_page=100"
@@ -10,8 +11,13 @@ LIMIT = 5_000_000
 
 
 def open_pulls():
+    headers = {}
+    if token := os.getenv("PULL_LOOKUP_TOKEN"):
+        headers["Authorization"] = "Bearer " + token
     for page in range(1, 6):
-        with urlopen(f"{API}&page={page}", timeout=15) as response:
+        with urlopen(
+            Request(f"{API}&page={page}", headers=headers), timeout=25
+        ) as response:
             data = response.read(LIMIT + 1)
             if len(data) > LIMIT:
                 raise ValueError("GitHub response too large")

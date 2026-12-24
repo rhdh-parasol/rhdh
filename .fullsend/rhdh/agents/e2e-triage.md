@@ -33,12 +33,15 @@ python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" source F1 'path/in/rhdh'
   --skip N when more_pages or next_skip is set. Narrow the prefix for
   large directories. A partial page cannot establish absence.
 - read selects one path relative to the build root. Use --match for
-  a literal substring, --bytes for length (default 64000, max 4194304),
+  a literal substring, --bytes for length (64000 for text, up to 4194304
+  for other views),
   --offset for a byte start, --tail for newest lines first, --skip to page
-  through results. Views are optional. --view junit summarizes selected XML.
+  through results. Listings show stored size. Logs can be much larger
+  when decompressed, so avoid assuming a byte range covers the whole file.
+  Views are optional. --view junit summarizes selected XML.
   --view timing calculates measured project starts, step failure and runtime
   phase totals from selected log or JSONL bytes. Phase totals may overlap.
-  Use measured markers for timing. Missing markers leave timing unknown.
+  Use the timing view for accurate measurements when making timing claims. Missing markers leave timing unknown.
 - --view image saves one PNG/JPEG privately for the Read tool. Inspect that
   image using Read. --view zip lists archive members using range requests.
   --member 'exact/name' reads one member as text or with another view.

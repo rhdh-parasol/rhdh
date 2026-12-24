@@ -64,6 +64,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
       id-token: write
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -120,6 +121,8 @@ jobs:
 
       - name: Verify observation coverage and render findings
         if: steps.diagnose.outcome == 'success'
+        env:
+          PULL_LOOKUP_TOKEN: ${{ github.token }}
         run: python3 "$NIGHTLY/triage.py" finish --folder nightly --output output
 
       - name: Write CI medic summary
