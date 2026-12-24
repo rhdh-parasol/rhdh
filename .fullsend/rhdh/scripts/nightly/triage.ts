@@ -119,14 +119,15 @@ function link(key: string) {
   return '[' + key.slice(prefix.length) + '](' + prow + key + ')';
 }
 function safe(text: string) {
+  // Escape Markdown first so a numeric HTML entity keeps its literal '#'.
   return text
+    .replace(/([\\\x60*_{}\[\]()|#])/g, '\\$1')
     .replaceAll('@', ' at ')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#x27;')
-    .replace(/([\\\x60*_{}\[\]()|#])/g, '\\$1');
+    .replaceAll("'", '&#x27;');
 }
 function counts(rows: Run[]) {
   const totals = new Map<string, number>();

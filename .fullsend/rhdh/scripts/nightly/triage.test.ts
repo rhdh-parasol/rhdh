@@ -305,6 +305,16 @@ test('unvalidated or unread failures remain retryable', () => {
   assert.equal(checkpoint(testBatch, [finding])[key].status, 'FAILURE');
   assert.match(report(testBatch, [finding], reads, null), /selected\.log/);
 });
+test('Markdown escapes preserve apostrophes and protect special characters', () => {
+  const result = report(
+    testBatch,
+    [{ ...finding, next_check: "Compare the nightly's <step> with #123" }],
+    reads,
+    null,
+  );
+  assert(result.includes('nightly&#x27;s &lt;step&gt; with \\#123'));
+});
+
 test('same-branch exact references only, without PR text', async () => {
   const pull = {
     base: { ref: 'main' },
