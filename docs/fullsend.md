@@ -166,6 +166,30 @@ deployment and spec references in open core PRs on the affected branch.
 PR descriptions stay outside the agent. Transcript uploads are disabled.
 Only reports and scheduled state are published as workflow artifacts.
 
+### Inspect a Playwright trace
+
+Fullsend can inspect a trace when it helps distinguish possible causes.
+The helper accepts any archive path from a build listing, including hashed
+report attachments. `--view trace` reads the ZIP directory. Each query then
+selects one stream. Repeated queries reuse cached byte ranges. No browser or
+dependency installation is needed to read traces.
+
+| Member suffix | Views | Details |
+| --- | --- | --- |
+| `.trace` | `actions`, `errors`, `console` | Actions, durations, source lines, test and page errors, console and test output. Use `--call ID` on actions for the last 20 log messages. |
+| `.trace` | `snapshots`, `frames`, `attachments` | Use `--call ID` on snapshots for bounded DOM text. Select an individual image member with `--view image`. |
+| `.network` | `requests` | Method, path, timing, status and failure. Omits request and response bodies, headers, query strings and cookies. |
+| `.stacks` | `stacks` | Browser call IDs with file basenames and line numbers. |
+
+Use `--failed` on actions, requests or console for a narrower selection.
+Each page has up to 25 rows. Use `--match`, `--tail` or `--skip` to explore.
+An incomplete action has no recorded completion. DOM excerpts resolve
+references to previous snapshots within the same frame. They cannot prove
+visibility or reproduce the rendered page. Trace streams are limited to
+4 MiB compressed and 24 MiB expanded. Missing, removed, unsupported and
+oversized streams leave gaps in the evidence. Check which stream the
+agent cited before drawing conclusions about a different browser context.
+
 ### Local checks
 
 Use Python 3.10+ with `PyYAML` and `jsonschema`, plus `curl` for the helper.
@@ -191,6 +215,18 @@ python3 "$helper" find F1 artifacts --match .png --page 1
 python3 "$helper" read F1 build-log.txt --tail --bytes 32000
 python3 "$helper" read F1 build-log.txt --view timing --bytes 2000000
 python3 "$helper" source F1 e2e-tests/playwright.config.ts
+```
+
+For a trace, substitute the archive path, member names and action ID
+from your own selections.
+
+```bash
+archive='path/from/listing.zip'
+python3 "$helper" read F1 "$archive" --view trace
+python3 "$helper" read F1 "$archive" --member test.trace --view errors
+python3 "$helper" read F1 "$archive" --member 0-trace.trace --view actions
+python3 "$helper" read F1 "$archive" --member 0-trace.trace --view snapshots --call call@6
+python3 "$helper" read F1 "$archive" --member 0-trace.network --view requests --failed
 ```
 
 Use `--page` for the next metadata page and `--skip` for additional matches

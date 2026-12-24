@@ -16,6 +16,7 @@ from pathlib import Path
 import artifacts
 import inspectors
 import inventory
+import playwright_trace
 import prow
 import related
 
@@ -114,7 +115,7 @@ def plan(rows, history):
 def prepare(folder, builds):
     target = folder / "target"
     dump(target / "evidence.json", {"builds": builds})
-    for name in ("artifacts.py", "inspectors.py"):
+    for name in ("artifacts.py", "inspectors.py", "playwright_trace.py"):
         shutil.copyfile(Path(__file__).with_name(name), target / name)
 
 
@@ -151,12 +152,19 @@ def read_index(log, builds):
             r"[a-zA-Z0-9_.-]{1,100}", name
         ) or inspectors.SENSITIVE.search(name):
             name = "artifact"
+        if item["view"] in playwright_trace.VIEWS:
+            member = item["member"].split("/")[-1]
+            if re.fullmatch(
+                r"[a-zA-Z0-9_.-]{1,80}", member
+            ) and not inspectors.SENSITIVE.search(member):
+                name += " / " + member
         index[code] = {
             "case": item["case"],
             "name": name,
             "bytes": item["bytes"],
             "view": item["view"],
             "source_ref": ref,
+            "removed": item.get("removed") is True,
         }
     return index
 
@@ -175,7 +183,13 @@ def validate(result, builds, reads):
         cited = set(finding["citations"])
         if not cited.issubset(reads):
             raise ValueError("Agent referenced a read outside this run")
-        inspected = {reads[c]["case"] for c in cited if not reads[c]["source_ref"]}
+        inspected = {
+            reads[c]["case"]
+            for c in cited
+            if not reads[c]["source_ref"]
+            and not reads[c].get("removed")
+            and reads[c].get("view") not in ("trace", "zip")
+        }
         if finding["category"] != "unknown" and not affected.issubset(inspected):
             raise ValueError(
                 "A diagnosis requires artifact evidence for each affected build"
@@ -250,6 +264,8 @@ def report(batch, findings, reads, matches):
         )
         for code, item in reads.items():
             ref = " at " + item["source_ref"] if item["source_ref"] else ""
+            if item.get("removed"):
+                ref += " (removed by Prow)"
             lines.append(
                 f"| {code} | {safe(item['name'] + ref)} | {item['view']} | {item['bytes']} |"
             )

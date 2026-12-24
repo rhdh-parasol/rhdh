@@ -45,11 +45,32 @@ python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" source F1 'path/in/rhdh'
 - --view image saves one PNG/JPEG privately for the Read tool. Inspect that
   image using Read. --view zip lists archive members using range requests.
   --member 'exact/name' reads one member as text or with another view.
+- Playwright trace ZIPs can have arbitrary names. A read with --view trace
+  lists stream names and sizes from the ZIP directory. Select one stream
+  with --member and a view below. The index alone says nothing about
+  what failed. A Prow removal notice means the contents are unavailable.
+  - .trace supports --view actions, errors, console, snapshots, frames or
+    attachments. Use --call with an exact ID on actions for its call log
+    or snapshots for recorded DOM text. Text can be partial or hidden.
+    A frame or attachment can point to a member for --view image.
+  - .network supports --view requests and .stacks supports --view stacks.
+    Use --failed on requests, actions or console to narrow results.
+    --match, --tail and --skip work on the selected stream.
+  - Compare action IDs, step IDs, page IDs and times within the same trace
+    context. A nearby HTTP error alone cannot establish causation. Hooks
+    and test errors can describe the same underlying failure.
+
+  ```sh
+  python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" read F1 'path/from/listing.zip' --view trace
+  python3 "$FULLSEND_TARGET_REPO_DIR/artifacts.py" read F1 'path/from/listing.zip' --member 'test.trace' --view errors
+  ```
+
 - source reads one public redhat-developer/rhdh file. Use --revision with a
   verified full commit SHA when available. The default branch tip is context
   only, not proof of what ran. Evidence and transfer budgets are shared.
 - Each successful read/source returns a cite ID. Use the exact IDs in
-  citations. Each diagnosed F needs its own build artifact citation.
+  citations. Each diagnosed F needs its own build artifact content citation.
+  Archive directories and removal notices alone cannot support a diagnosis.
   Use unknown for insufficient evidence. Empty citations are allowed only
   when reads were unavailable. Explain the gap so a medic can follow up.
   Never claim a screenshot, trace, code path or timing you did not inspect.

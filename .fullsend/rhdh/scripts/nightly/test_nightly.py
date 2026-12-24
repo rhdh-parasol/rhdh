@@ -49,6 +49,8 @@ def selection(path="arbitrary/dir/build.log", **kw):
         "action": "read",
         "view": "text",
         "member": "",
+        "call": "",
+        "failed": False,
         "skip": 0,
     }
     return SimpleNamespace(**{**opts, **kw})
@@ -469,3 +471,263 @@ class Investigation(unittest.TestCase):
     def test_lookup_failure_is_visible(self, _):
         result = related.lookup(self.builds, [FINDING])
         self.assertIn("incomplete", " ".join(related.summary(result)))
+
+
+class PlaywrightTrace(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.browser = artifacts.Browser(
+            "F1", triage.metadata(FAILURE), self.folder / "cache", self.folder / "out"
+        )
+
+    def archive(self, **files):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("resources/untouched.jpg", b"x" * 200000)
+            for name, entries in files.items():
+                body = (
+                    entries
+                    if isinstance(entries, bytes)
+                    else "\n".join(json.dumps(e) for e in entries)
+                )
+                z.writestr(name, body, compress_type=zipfile.ZIP_DEFLATED)
+        data = buf.getvalue()
+
+        def ranged(url, limit, span):
+            if not span:
+                return json.dumps({"size": len(data)}).encode(), False
+            start, end = map(int, span.split("-"))
+            self.assertGreater(start, 200000)
+            return data[start : end + 1], True
+
+        mock = patch("artifacts.download", side_effect=ranged)
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def read(self, view, member="test.trace", **opts):
+        return self.browser.open(
+            selection("data/hash.zip", view=view, member=member, **opts)
+        )
+
+    def test_trace_lists_only_streams_and_reuses_ranges_for_action_detail(self):
+        items = [
+            {"type": "context-options", "version": 8, "origin": "testRunner"},
+            {
+                "type": "before",
+                "callId": "a",
+                "startTime": 10,
+                "title": "beforeAll",
+                "stack": [{"file": "/ci/tests/ldap.spec.ts", "line": 43}],
+            },
+            {
+                "type": "before",
+                "callId": "b",
+                "startTime": 11,
+                "method": "click",
+                "params": {"selector": "Retry", "value": "omit"},
+            },
+            {"type": "log", "callId": "b", "message": "waiting for button"},
+            {
+                "type": "after",
+                "callId": "b",
+                "endTime": 15,
+                "error": {"message": "Timeout"},
+            },
+            {"type": "after", "callId": "a", "endTime": 16},
+            {"type": "before", "callId": "c", "startTime": 17, "title": "teardown"},
+            {"type": "error", "message": "setup failed"},
+        ]
+        fetch = self.archive(**{"test.trace": items, "0-trace.network": []})
+        listing = self.read("trace", "")
+        self.assertEqual(listing["content"]["streams"], 2)
+        self.assertLess(listing["bytes"], 1000)
+        result = self.read("actions")
+        n = fetch.call_count
+        rows = result["content"]["rows"]
+        self.assertEqual(
+            [r["state"] for r in rows], ["completed", "failed", "incomplete"]
+        )
+        self.assertEqual(rows[0]["source"], {"file": "ldap.spec.ts", "line": 43})
+        self.assertEqual(rows[1]["duration_ms"], 4)
+        self.assertNotIn("omit", json.dumps(result))
+        detail = self.read("actions", call="b")
+        self.assertEqual(detail["content"]["rows"][0]["log"], ["waiting for button"])
+        self.assertNotEqual(result["cite"], detail["cite"])
+        self.assertEqual(self.read("actions", failed=True)["content"]["matches"], 1)
+        self.assertEqual(self.read("errors")["content"]["matches"], 2)
+        self.assertEqual(fetch.call_count, n)
+        reads = triage.read_index(self.folder / "out/reads.jsonl", {"F1": FAILURE})
+        self.assertEqual(reads[detail["cite"]]["name"], "hash.zip / test.trace")
+        self.assertNotIn("waiting", json.dumps(reads))
+        triage.validate(
+            {"findings": [dict(FINDING, citations=[detail["cite"]])]},
+            {"F1": FAILURE},
+            reads,
+        )
+
+    def test_requests_leave_out_bodies_headers_and_url_parameters(self):
+        req = {
+            "method": "POST",
+            "url": "https://omit.example/api/catalog?omit=1#omit",
+            "headers": ["omit"],
+            "postData": "omit",
+            "cookies": ["omit"],
+        }
+        events = [
+            {
+                "type": "resource-snapshot",
+                "snapshot": {
+                    "request": req,
+                    "response": {"status": s, "content": "omit"},
+                    "time": 9,
+                    "_monotonicTime": 60,
+                },
+            }
+            for s in (200, 503, 0)
+        ]
+        self.archive(**{"1-trace.network": events})
+        result = self.read("requests", "1-trace.network", failed=True)
+        self.assertNotIn("omit", json.dumps(result))
+        rows = result["content"]["rows"]
+        self.assertEqual([r["status"] for r in rows], [503, 0])
+        self.assertEqual(rows[0]["path"], "/api/catalog")
+
+    def test_frames_stacks_attachments_and_console(self):
+        events = [
+            {"type": "console", "messageType": "log", "text": "info"},
+            {"type": "console", "messageType": "error", "text": "Bearer omit"},
+            {
+                "type": "event",
+                "method": "pageError",
+                "params": {"error": {"message": "failed"}},
+            },
+            {"type": "screencast-frame", "timestamp": 32, "sha1": "page@one.jpeg"},
+            {
+                "type": "after",
+                "callId": "call@6",
+                "attachments": [
+                    {
+                        "name": "screenshot",
+                        "sha1": "pic.png",
+                        "contentType": "image/png",
+                        "base64": "omit",
+                    }
+                ],
+            },
+        ]
+        stacks = {"files": ["/tmp/test.ts"], "stacks": [[6, [[0, 10, 4, "foo"]]]]}
+        self.archive(**{"test.trace": events, "0-trace.stacks": [stacks]})
+        result = self.read("console", failed=True)
+        self.assertEqual(result["content"]["matches"], 2)
+        self.assertNotIn("omit", json.dumps(result))
+        self.assertEqual(
+            self.read("frames")["content"]["rows"][0]["member"],
+            "resources/page@one.jpeg",
+        )
+        attachment = self.read("attachments")["content"]["rows"][0]
+        self.assertEqual(attachment["member"], "resources/pic.png")
+        self.assertNotIn("omit", json.dumps(attachment))
+        stack = self.read("stacks", "0-trace.stacks")["content"]["rows"][0]
+        self.assertEqual(
+            stack, {"id": "call@6", "source": [{"file": "test.ts", "line": 10}]}
+        )
+
+    def test_snapshots_resolve_same_frame_references_without_input_or_script(self):
+        def snap(call, frame, html):
+            return {
+                "type": "frame-snapshot",
+                "snapshot": {"callId": call, "frameId": frame, "html": html},
+            }
+
+        events = [
+            snap(
+                "a",
+                "main",
+                [
+                    "BODY",
+                    {},
+                    ["H1", {}, "Dashboard"],
+                    ["INPUT", {"value": "omit"}],
+                    ["SCRIPT", {}, "omit"],
+                    ["TEXTAREA", {}, "omit"],
+                ],
+            ),
+            snap("a", "sub", ["H1", {}, "Other frame"]),
+            snap("b", "main", ["BODY", {}, [[1, 1]], "Unavailable"]),
+            snap("c", "main", [[1, 1]]),
+            snap("d", "main", [[99, 0]]),
+        ]
+        self.archive(**{"test.trace": events})
+        self.assertNotIn("dom_text", json.dumps(self.read("snapshots")))
+        row = self.read("snapshots", call="c")["content"]["rows"][0]
+        self.assertEqual(row["dom_text"], ["Dashboard", "Unavailable"])
+        self.assertFalse(row["partial"])
+        self.assertTrue(
+            self.read("snapshots", call="d")["content"]["rows"][0]["partial"]
+        )
+        self.assertEqual(
+            self.read("snapshots", call="a")["content"]["rows"][0]["dom_text"],
+            ["Dashboard"],
+        )
+
+    def test_malformed_missing_and_oversized_members(self):
+        self.archive(
+            **{
+                "bad.trace": b"{",
+                "test.trace": [{"type": "error", "message": "Timeout"}],
+            }
+        )
+        with self.assertRaises(ValueError):
+            self.read("errors", "bad.trace")
+        with self.assertRaises(ValueError):
+            self.read("requests", "test.trace")
+        with self.assertRaises(KeyError):
+            self.read("errors", "missing.trace")
+        with patch("playwright_trace.EXPANDED_LIMIT", 5), self.assertRaises(ValueError):
+            self.read("errors")
+
+    def test_page_offsets_and_tail_do_not_conflate_citations(self):
+        self.archive(
+            **{
+                "test.trace": [
+                    {"type": "error", "message": f"Timeout {n}"} for n in range(30)
+                ]
+            }
+        )
+        first = self.read("errors")
+        second = self.read("errors", skip=first["content"]["next_skip"])
+        self.assertEqual(len(second["content"]["rows"]), 5)
+        self.assertNotEqual(first["cite"], second["cite"])
+        self.assertEqual(
+            self.read("errors", tail=True, match="timeout 2")["content"]["rows"][0][
+                "error"
+            ],
+            "Timeout 29",
+        )
+
+    @patch("artifacts.download")
+    def test_removed_zip_returns_notice(self, fetch):
+        fetch.side_effect = [(b'{"size":76}', False), (artifacts.REMOVED + b"\n", True)]
+        result = self.read("errors")
+        self.assertIn("removed", result["content"])
+        reads = triage.read_index(self.folder / "out/reads.jsonl", {"F1": FAILURE})
+        with self.assertRaisesRegex(ValueError, "artifact evidence"):
+            triage.validate(
+                {"findings": [dict(FINDING, citations=[result["cite"]])]},
+                {"F1": FAILURE},
+                reads,
+            )
+
+    def test_archive_index_alone_cannot_back_a_diagnosis(self):
+        self.archive(**{"test.trace": []})
+        for view in ("trace", "zip"):
+            listing = self.read(view, "")
+            reads = triage.read_index(self.folder / "out/reads.jsonl", {"F1": FAILURE})
+            with self.assertRaisesRegex(ValueError, "artifact evidence"):
+                triage.validate(
+                    {"findings": [dict(FINDING, citations=[listing["cite"]])]},
+                    {"F1": FAILURE},
+                    reads,
+                )

@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
+import playwright_trace
 from inspectors import ANSI, clean, failed_tests, progress, project_timeline
 
 STORE = "https://storage.googleapis.com"
@@ -21,7 +22,7 @@ SOURCE = "https://raw.githubusercontent.com/redhat-developer/rhdh"
 LIMIT = 4 * 1024 * 1024
 BUDGET = 48 * 1024 * 1024
 MAX_REQUESTS = 140
-VIEWS = ["text", "image", "zip", "junit", "timing"]
+VIEWS = ["text", "image", "zip", "junit", "timing", "trace", *playwright_trace.VIEWS]
 REMOVED = b"This file contained potentially sensitive information and has been removed."
 PRIVATE = re.compile(
     r"(?i)(?:^|/)(?:secrets?|kubeconfig|audit-logs?|credentials|private[-_]key)(?:[./_-]|$)|[.](?:pem|key|p12)$"
@@ -164,7 +165,13 @@ class Browser:
             url = f"{STORE}/{BUCKET}/{quote(self.root + path)}"
         if not 0 < args.bytes <= LIMIT or args.offset < 0:
             raise ValueError("Select 1 to 4194304 bytes at a nonnegative offset")
-        if args.view == "zip" or args.member:
+        if args.view in playwright_trace.VIEWS:
+            playwright_trace.validate(args)
+        elif args.call or args.failed:
+            raise playwright_trace.TraceError(
+                "Use a trace stream view for these filters."
+            )
+        if args.view in ("zip", "trace") or args.member:
             if args.action != "read":
                 raise ValueError("ZIP access is for build artifacts")
             # Query object size separately. The archive itself can be gigabytes.
@@ -196,6 +203,15 @@ class Browser:
             "member": args.member,
             "offset": -args.bytes if args.tail else args.offset,
         }
+        if isinstance(value, str):
+            # Only removal notices return a plain string.
+            record["removed"] = True
+        # Distinguish different filtered pages of the same stream without
+        # copying search terms or trace data into the read log.
+        if args.view in playwright_trace.VIEWS or args.view == "trace":
+            record["selection"] = digest(
+                json.dumps([args.match, args.skip, args.tail, args.call, args.failed])
+            )
         code = receipt_id(record)
         with (self.output / "reads.jsonl").open("a") as out:
             out.write(json.dumps({"id": code, **record}) + "\n")
@@ -203,6 +219,10 @@ class Browser:
 
     def archive(self, reader, args):
         with zipfile.ZipFile(reader) as z:
+            if args.view == "trace":
+                if args.member:
+                    raise ValueError("Use a stream view with --member")
+                return playwright_trace.index(z.infolist(), args)
             if not args.member:
                 if args.view != "zip":
                     raise ValueError("Select a member or use --view zip")
@@ -217,12 +237,21 @@ class Browser:
                 }
             else:
                 item = z.getinfo(relative(args.member))
+                stream = args.view in playwright_trace.VIEWS
+                max_size = playwright_trace.EXPANDED_LIMIT if stream else LIMIT
                 if (
-                    item.file_size > LIMIT
+                    item.file_size > max_size
                     or item.compress_size > LIMIT
                     or item.flag_bits & 1
                 ):
                     raise ValueError("Member too large or encrypted")
+                if stream:
+                    if item.compress_type not in (
+                        zipfile.ZIP_STORED,
+                        zipfile.ZIP_DEFLATED,
+                    ):
+                        raise ValueError("Unsupported trace compression")
+                    return playwright_trace.inspect(z.read(item), args)
                 value = self.render(z.read(item), args)
         return value
 
@@ -327,6 +356,14 @@ def main():
     start.add_argument("--tail", action="store_true")
     cli.add_argument("--view", choices=VIEWS, default="text")
     cli.add_argument(
+        "--call", default="", help="Exact action ID for actions or snapshot details"
+    )
+    cli.add_argument(
+        "--failed",
+        action="store_true",
+        help="Only failed requests, actions or console errors",
+    )
+    cli.add_argument(
         "--member", default="", help="Exact file inside a ZIP, never extracted"
     )
     cli.add_argument("--revision", default="", help="Optional tested commit for source")
@@ -362,6 +399,8 @@ if __name__ == "__main__":
         raise SystemExit(
             f"Read failed (curl {exc.returncode}). Check exact path or select a different range. The transfer cap is 4 MiB."
         ) from None
+    except playwright_trace.TraceError as exc:
+        raise SystemExit(str(exc)) from None
     except (
         OSError,
         ValueError,
