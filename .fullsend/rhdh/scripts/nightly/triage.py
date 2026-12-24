@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import prow
+import related
 
 DAY = 86400
 SCHEMA = Path(__file__).resolve().parents[2] / "schemas/e2e-triage.schema.json"
@@ -62,10 +63,12 @@ def collect(scope, url, done, since):
     if not jobs:
         raise ValueError("Unknown job scope")
 
+    completed = {k for k, row in done.items() if row["status"] in TERMINAL}
+
     def scan(job):
         rows = []
         try:
-            rows.extend(prow.discover(job, None, since, done))
+            rows.extend(prow.discover(job, None, since, completed))
         except (OSError, ValueError, KeyError, TypeError):
             rows.append({"key": job, "status": "DISCOVERY_ERROR"})
         return rows
@@ -97,7 +100,8 @@ def plan(rows, history, *, offline=False):
     if offline:
         return inputs, repeats
     failures = sorted(
-        (r for r in rows if r["status"] in FAILURES), key=lambda r: r["start"]
+        (r for r in rows if r["status"] in FAILURES),
+        key=lambda r: (history.get(r["key"], {}).get("attempts", 0), r["start"]),
     )
     previous = {}
     for run in sorted(history.values(), key=lambda r: r["start"]):
@@ -225,6 +229,7 @@ def report(batch, findings):
                 "**Next check** — " + safe(finding["next_check"]),
             ]
         )
+    lines.extend(related.summary(batch.get("related")))
     for repeat in batch["repeats"]:
         lines.append(
             f"- {link(repeat['key'])} repeats {link(repeat['previous'])} — "
@@ -299,7 +304,17 @@ def finish(folder, result=None):
     )
     for row in batch["rows"]:
         key = row["key"]
-        if row["status"] in TERMINAL and key not in waiting and not batch["offline"]:
+        if batch["offline"]:
+            continue
+        if key in waiting or row["status"] == "EVIDENCE_ERROR":
+            # One unavailable artifact or rejected batch must not block newer work.
+            history[key] = {
+                "key": key,
+                "status": "RETRY",
+                "start": row["start"],
+                "attempts": history.get(key, {}).get("attempts", 0) + 1,
+            }
+        elif row["status"] in TERMINAL:
             row.setdefault("known", {}).update(known.get(key, {}))
             history[key] = row
     dump(folder / "state.json", history)
@@ -315,6 +330,7 @@ def finish(folder, result=None):
                 if info.get("timeline")
             },
             "repeats": batch["repeats"],
+            "related": batch.get("related"),
         },
     )
     (folder / "summary.md").write_text(report(batch, findings))
@@ -327,6 +343,7 @@ def main():
     parser.add_argument("--scope", default="pilot")
     parser.add_argument("--url", default="")
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--related-prs", action="store_true")
     parser.add_argument("--output", type=Path, help="Fullsend run output root")
     args = parser.parse_args()
     folder = args.folder
@@ -359,6 +376,9 @@ def main():
             "inputs": inputs,
             "repeats": repeats,
             "offline": bool(args.replay),
+            "related": related.lookup(inputs["builds"])
+            if args.related_prs and inputs["builds"]
+            else None,
         },
     )
     dump(folder / "target" / "evidence.json", inputs)

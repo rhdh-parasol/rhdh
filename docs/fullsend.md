@@ -134,9 +134,18 @@ interval between the last Playwright project start and the failed test
 step when both timestamps exist. Runtime events can be concurrent and
 record repeated deployments. Their last timestamps are not project starts.
 The collector samples up to twelve failed JUnit test cases per deployment
-and reports omissions. It caps analysis at six builds, oldest first. More
+and reports omissions. It caps analysis at six builds, prioritizing builds
+with the fewest attempts and then the oldest start time. Other failures
 are listed as queued and picked up by later scheduled runs within the window.
 Manually replay older builds by URL.
+
+For builds selected for analysis the runner also checks open public core
+PRs targeting the same branch. It looks for exact build references, test
+paths and specific deployment names in PR titles and descriptions. An
+exact match is a lead for a medic to verify. A GitHub error is reported
+as an incomplete lookup. The runner keeps PR text out of the model,
+artifacts and checkpoint. Only PR numbers, matched builds and reference
+types appear in the reports.
 
 A single Fullsend batch compares the new observations. The direct pinned
 action accepts a prepared evidence directory without a GitHub trigger issue.
@@ -161,7 +170,7 @@ Use Python 3.10+ with `jsonschema` installed for validation.
 dir=.fullsend/rhdh/scripts/nightly
 python3 -m unittest discover -s "$dir" -v
 fullsend lint e2e-triage --offline --strict --forge github
-python3 "$dir/triage.py" collect --scope pilot --folder /tmp/rhdh-nightly
+python3 "$dir/triage.py" collect --related-prs --scope pilot --folder /tmp/rhdh-nightly
 ```
 
 For offline timing data, add `--replay builds.csv` with columns `prow_url`,

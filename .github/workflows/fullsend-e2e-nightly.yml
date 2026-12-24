@@ -71,6 +71,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install report validator
+        run: python3 -m pip install 'jsonschema==4.26.0'
+
       - name: Restore most recent scheduled checkpoint
         if: github.event_name == 'schedule'
         env:
@@ -91,7 +94,7 @@ jobs:
         env:
           SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'pilot' }}
           PROW_URL: ${{ inputs.prow_url }}
-        run: python3 "$NIGHTLY/triage.py" collect --scope "$SCOPE" --url "$PROW_URL" --folder nightly
+        run: python3 "$NIGHTLY/triage.py" collect --related-prs --scope "$SCOPE" --url "$PROW_URL" --folder nightly
 
       - name: Restrict this run's artifacts to the validated report
         if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run

@@ -2,9 +2,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import prow
+import related
 import triage
 
 JOB, OPERATOR = prow.PILOT
@@ -151,13 +153,17 @@ class Analysis(unittest.TestCase):
                 },
             )
             triage.finish(folder)
-            self.assertEqual(json.loads((folder / "state.json").read_text()), {})
+            retry = json.loads((folder / "state.json").read_text())
+            self.assertEqual(retry[KEY]["status"], "RETRY")
+            self.assertEqual(retry[KEY]["attempts"], 1)
             with self.assertRaises(ValueError):
                 triage.finish(folder, {"findings": [FINDING]})
             triage.finish(
                 folder, {"findings": [dict(FINDING, observations=["F1", "F2"])]}
             )
-            self.assertEqual(len(json.loads((folder / "state.json").read_text())), 2)
+            done = json.loads((folder / "state.json").read_text())
+            self.assertEqual(len(done), 2)
+            self.assertEqual(done[KEY]["status"], "FAILURE")
             self.assertIn(prow.PROW + KEY, (folder / "summary.md").read_text())
 
     def test_reject_duplicate_missing_or_unsafe_output(self):
@@ -249,3 +255,73 @@ INFO[2026-12-24T06:09:18Z] Step phase test failed after 2h1m52s.
             )
         )
         self.assertEqual(obs, [{"status": "job failed outside reported projects"}])
+
+
+class Queue(unittest.TestCase):
+    @patch("prow.evidence", return_value={"projects": []})
+    def test_unvalidated_batch_does_not_starve_queue(self, _):
+        rows = [
+            dict(FAILURE, key=JOB + "/" + str(i), start=i)
+            for i in range(triage.BATCH + 1)
+        ]
+        retry = {r["key"]: {**r, "status": "RETRY", "attempts": 1} for r in rows[:-1]}
+        inputs, _ = triage.plan(rows, retry)
+        self.assertIn(rows[-1]["key"], inputs["builds"])
+        self.assertEqual(rows[-2]["status"], "QUEUED")
+
+    @patch("prow.discover", return_value=[])
+    def test_discovery_revisits_unvalidated_work(self, discover):
+        triage.collect(
+            "pilot", "", {KEY: {**FAILURE, "status": "RETRY"}, "done": FAILURE}, 0
+        )
+        self.assertEqual(discover.call_args.args[-1], {"done"})
+
+
+class RelatedWork(unittest.TestCase):
+    BUILDS: ClassVar[dict] = {
+        KEY: {
+            "branch": "main",
+            "projects": [
+                {"project": "showcase-operator", "status": "passed"},
+                {"project": "showcase-runtime", "status": "incomplete"},
+                {
+                    "project": "showcase",
+                    "status": "tests failed",
+                    "tests": [{"spec": "e2e/auth/ldap.spec.ts"}],
+                },
+            ],
+        }
+    }
+
+    @patch("related.open_pulls")
+    def test_only_exact_same_branch_references_and_no_body_in_report(self, pulls):
+        base = {
+            "base": {"ref": "main"},
+            "title": "untrusted",
+            "body": "showcase-runtime",
+        }
+        pulls.return_value = [
+            {**base, "number": 1},
+            {**base, "number": 2, "base": {"ref": "release-2.1"}},
+            {
+                **base,
+                "number": 3,
+                "body": "showcase-operator showcase showcase-runtime-next",
+            },
+            {**base, "number": 4, "body": prow.PROW + KEY},
+            {**base, "number": 5, "body": "fix e2e/auth/ldap.spec.ts"},
+        ]
+        result = related.lookup(self.BUILDS)
+        self.assertTrue(result["complete"])
+        self.assertEqual(
+            [(m["pr"], m["match"]) for m in result["matches"]],
+            [(1, "deployment"), (4, "Prow build"), (5, "test path")],
+        )
+        self.assertNotIn("untrusted", json.dumps(result))
+        self.assertIn("redhat-developer/rhdh/pull/1", " ".join(related.summary(result)))
+
+    @patch("related.open_pulls", side_effect=OSError("unavailable"))
+    def test_lookup_failure_cannot_be_mistaken_for_no_match(self, _):
+        result = related.lookup(self.BUILDS)
+        self.assertFalse(result["complete"])
+        self.assertIn("incomplete", " ".join(related.summary(result)))

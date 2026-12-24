@@ -1,4 +1,4 @@
-# Scheduled and manual invocation only. No forge or PR trigger.
+# The dedicated nightly workflow supplies evidence. No Fullsend event trigger.
 agent: rhdh/agents/e2e-triage.md
 role: triage
 slug: rhdh-e2e-triage
