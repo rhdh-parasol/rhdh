@@ -93,3 +93,83 @@ Or pass `bases=release-2.1,release-2.2` on `workflow_dispatch`.
 | `.fullsend/rhdh/cve-schedule.yaml` | Bases / alerts repo for the CVE planner |
 | `.github/workflows/fullsend.yaml` | Event shim |
 | `.github/workflows/fullsend-cve-schedule.yml` | Weekly Dependabot CVE bump fan-out |
+
+## Nightly E2E triage on Parasol
+
+[Fullsend nightly E2E triage](../.github/workflows/fullsend-e2e-nightly.yml)
+reads public OpenShift CI artifacts for core. It runs only in
+`rhdh-parasol/rhdh`. Prow still schedules the tests. No workflow step files
+issues, edits tests, comments, sends Slack messages or reruns a cluster job.
+
+### Try it
+
+1. On a same-repository human PR changing this workflow or its agent, the
+   `test` job runs the offline suite. The `triage` job then exercises the live
+   pilot against the last 72 hours of main OCP Helm and Operator results.
+   Fork PRs run the offline suite only.
+2. Once on main, use **Actions → Fullsend nightly E2E triage → Run workflow**.
+   Start with `dry_run` enabled to inspect the build and project summary.
+   Select the pilot, one branch, or all 58 jobs. Alternatively paste an exact
+   core periodic URL from Prow to replay one build, even outside the window.
+3. Clear `dry_run` to run the agent on failures. Inspect the job summary and
+   download `nightly-triage` for Markdown and JSON. Check the observed phase,
+   supporting evidence and next check against the linked Prow runs before
+   acting. Treat a proposed test fix as a lead for the CI medic. Use the
+   normal RHIDP process for tracking. A build can have several causes.
+
+Scheduled checks run at 17 and 47 minutes past the hour from 00:17 through
+16:47 UTC on weekdays, plus 21:17 daily. Set the repository variable
+`E2E_TRIAGE_SCOPE` to `pilot` (default), `main`, `release-2.1`, `release-1.10`,
+`all`, or `off` to suspend the schedule. PR and manual runs are independent
+of scheduled state.
+
+### How it works
+
+The collector reads paginated GCS listings and individual completion records.
+A failed Prow step can have passing tests. Inspect the build log and each
+deployment's reporting files before JUnit. A timeout can leave a provisional
+failure with count N/A. The collector also samples runtime progress if present.
+It caps detailed analysis at six failed builds per run, oldest first. More
+are listed as queued and picked up by later scheduled runs within the window.
+Manually replay older builds by URL.
+
+A single Fullsend batch compares the new observations. The direct pinned
+action accepts a prepared evidence directory without a GitHub trigger issue.
+The sandbox receives filtered evidence and Vertex access, with no forge
+provider or Jira credentials. Uses the same Vertex settings as the CVE
+workflow. Automatic Fullsend transcript uploads are disabled for this run.
+The runner validates schema and exact observation coverage before rendering.
+Raw logs, JUnit, progress data and the evidence directory stay on the runner.
+
+Scheduled runs restore the latest available `nightly-state` artifact and
+remember terminal builds by job and ID for 30 days. An exact repeated test
+failure in the same job can reuse a previous finding until the next green
+build. Missing checkpoints cause a 72-hour replay. Pending, failed collection
+and unvalidated findings are retried within the window. Check the summary
+even if the workflow fails. The fallback summary shows the affected builds.
+
+### Local checks
+
+Use Python 3.10+ with `jsonschema` installed for validation.
+
+```bash
+dir=.fullsend/rhdh/scripts/nightly
+python3 -m unittest discover -s "$dir" -v
+fullsend lint e2e-triage --offline --strict --forge github
+python3 "$dir/triage.py" collect --scope pilot --folder /tmp/rhdh-nightly
+```
+
+For offline timing data, add `--replay builds.csv` with columns `prow_url`,
+`start_utc` (ISO UTC seconds) and `prow` (terminal result). This mode checks
+build identities and totals without fetching evidence or invoking a model.
+Use a fresh output directory for each independent experiment.
+
+The [approved job names](../.fullsend/rhdh/scripts/nightly/jobs.txt) come
+from [OpenShift CI periodics](https://github.com/openshift/release/tree/393953e6bb1079d65707cf7899d685dcbf22eeb7/ci-operator/jobs/redhat-developer/rhdh).
+Refresh them when a branch or job changes. From an openshift/release checkout
+run the following and review the diff and scope choices.
+
+```bash
+yq -r '.periodics[] | select(.name | test("-e2e-.*-nightly$")) | .name' \
+  ci-operator/jobs/redhat-developer/rhdh/*-periodics.yaml | sort -u
+```

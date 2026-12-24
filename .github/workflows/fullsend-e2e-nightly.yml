@@ -1,0 +1,148 @@
+name: Fullsend nightly E2E triage
+
+on:
+  schedule:
+    - cron: '17,47 0-16 * * 1-5'
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Core periodic jobs to inspect
+        type: choice
+        options: [pilot, main, release-2.1, release-1.10, all]
+        default: pilot
+      prow_url:
+        description: Optional core periodic Prow URL, overriding scope
+        type: string
+      dry_run:
+        description: Collect and summarize only, without inference
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/fullsend-e2e-nightly.yml
+      - .fullsend/rhdh/scripts/nightly/**
+      - .fullsend/rhdh/agents/e2e-triage.md
+      - .fullsend/rhdh/harness/e2e-triage.yaml
+      - .fullsend/rhdh/policies/e2e-triage.yaml
+      - .fullsend/rhdh/schemas/e2e-triage.schema.json
+
+permissions: {}
+
+concurrency:
+  group: nightly-triage-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NIGHTLY: .fullsend/rhdh/scripts/nightly
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m pip install 'jsonschema==4.26.0'
+          python3 -m unittest discover -s "$NIGHTLY" -v
+
+  triage:
+    needs: test
+    # PR smoke tests use the same two live jobs as the pilot, never its state.
+    if: >-
+      !cancelled() && github.repository == 'rhdh-parasol/rhdh' &&
+      ((github.event_name == 'pull_request' && needs.test.result == 'success' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.type == 'User') ||
+       (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+        (github.event_name != 'schedule' || vars.E2E_TRIAGE_SCOPE != 'off')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore most recent scheduled checkpoint
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow fullsend-e2e-nightly.yml \
+            --event schedule --branch main --status completed --limit 5 --json databaseId --jq '.[].databaseId')
+          for id in $ids; do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name nightly-state --dir nightly; then
+              exit 0
+            fi
+          done
+          echo "::notice::No recent checkpoint. Replaying the last 72 hours."
+
+      - name: Collect core results
+        id: collect
+        env:
+          SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'pilot' }}
+          PROW_URL: ${{ inputs.prow_url }}
+        run: python3 "$NIGHTLY/triage.py" collect --scope "$SCOPE" --url "$PROW_URL" --folder nightly
+
+      - name: Restrict this run's artifacts to the validated report
+        if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
+        run: |
+          printf '\nartifacts:\n    content: none\n' >> .fullsend/config.yaml
+
+      - name: Diagnose the batch with Fullsend
+        id: diagnose
+        if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
+        uses: fullsend-ai/fullsend@d11de3ea0dde5aa652110b6716c19e000c426df7 # v0.57.1
+        env:
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          CLOUD_ML_REGION: ${{ vars.FULLSEND_GCP_REGION }}
+        with:
+          agent: e2e-triage
+          role: triage
+          version: v0.57.1
+          fullsend-dir: .fullsend
+          target-repo: nightly/target
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+
+      - name: Verify observation coverage and render findings
+        if: steps.diagnose.outcome == 'success'
+        run: python3 "$NIGHTLY/triage.py" finish --folder nightly --output output
+
+      - name: Write CI medic summary
+        if: always() && steps.collect.outcome == 'success'
+        run: cat nightly/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save report
+        if: always() && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-triage
+          retention-days: 14
+          path: |
+            nightly/summary.md
+            nightly/report.json
+          if-no-files-found: error
+
+      - name: Checkpoint completed scheduled work
+        if: always() && steps.collect.outcome == 'success' && github.event_name == 'schedule'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-state
+          path: nightly/state.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Flag partial discovery or missing evidence
+        if: steps.collect.outputs.errors != '0'
+        run: exit 1

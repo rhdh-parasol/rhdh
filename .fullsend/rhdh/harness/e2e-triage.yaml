@@ -1,0 +1,28 @@
+# Scheduled and manual invocation only. No forge or PR trigger.
+agent: rhdh/agents/e2e-triage.md
+role: triage
+slug: rhdh-e2e-triage
+model: claude-sonnet-5-5
+image: ghcr.io/fullsend-ai/fullsend-code:0.57.1
+policy: rhdh/policies/e2e-triage.yaml
+input_source: external
+timeout_minutes: 20
+validation_loop:
+  schema: rhdh/schemas/e2e-triage.schema.json
+  script: rhdh/scripts/nightly/validate.sh
+  max_iterations: 2
+host_files:
+  - src: ${GOOGLE_APPLICATION_CREDENTIALS}
+    dest: /tmp/.gcp-credentials.json
+  - src: ${GCP_OIDC_TOKEN_FILE}
+    dest: /sandbox/workspace/.gcp-oidc-token
+    optional: true
+env:
+  runner:
+    FULLSEND_OUTPUT_FILE: agent-result.json
+  sandbox:
+    CLAUDE_CODE_USE_VERTEX: "1"
+    ANTHROPIC_VERTEX_PROJECT_ID: "${ANTHROPIC_VERTEX_PROJECT_ID}"
+    CLOUD_ML_REGION: "${CLOUD_ML_REGION}"
+    GOOGLE_APPLICATION_CREDENTIALS: /tmp/.gcp-credentials.json
+    GOOGLE_CLOUD_PROJECT: "${GOOGLE_CLOUD_PROJECT}"

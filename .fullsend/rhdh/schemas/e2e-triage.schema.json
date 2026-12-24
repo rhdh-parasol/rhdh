@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["observations", "category", "confidence", "cause", "evidence", "next_check"],
+        "properties": {
+          "observations": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^F[1-9][0-9]*$" }
+          },
+          "category": {
+            "enum": ["test_fix", "product_bug", "environment", "deployment", "upstream_test_utils", "infra_flake", "timeout", "unknown"]
+          },
+          "confidence": { "enum": ["high", "medium", "low"] },
+          "cause": { "type": "string", "minLength": 8, "maxLength": 300 },
+          "evidence": { "type": "string", "minLength": 8, "maxLength": 600 },
+          "next_check": { "type": "string", "minLength": 8, "maxLength": 400 }
+        }
+      }
+    }
+  }
+}
