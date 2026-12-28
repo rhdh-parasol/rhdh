@@ -212,13 +212,13 @@ export function report(
   const owner = (f: Finding) => builds[f.observations[0]].branch;
   const diagnosed = new Set(
     findings
-      .filter((f) => f.category !== 'unknown')
+      .filter((f) => f.resolution === 'confirmed')
       .flatMap((f) => f.observations),
   );
   lines.push(
     '',
     diagnosed.size +
-      ' failed builds with diagnoses · ' +
+      ' failed builds with confirmed causes · ' +
       findings.length +
       ' findings · ' +
       status(rows, 'QUEUED') +
@@ -263,7 +263,7 @@ export function report(
     );
     if (pending.length)
       lines.push(
-        '**Unresolved or queued** — ' +
+        '**Cause unconfirmed or queued** — ' +
           pending.map((r) => link(r.key)).join(', '),
         '',
       );
@@ -275,6 +275,15 @@ export function report(
         safe(f.impact),
         '',
         affected.map((r) => link(r.key)).join(' · '),
+        '',
+        '**' +
+          (f.resolution === 'confirmed'
+            ? 'Cause confirmed'
+            : f.resolution === 'continue'
+              ? 'Investigation pending'
+              : 'Further evidence unavailable') +
+          '** — ' +
+          safe(f.probe),
         '',
         '**Observed** — ' + safe(f.evidence),
         '',
@@ -302,7 +311,14 @@ export function report(
               (m.branch ?? b) +
               '. Verify relevance and branch applicability.',
           );
-      const evidence = f.citations.map((id) => {
+      const evidence = [
+        ...new Set([
+          ...f.citations,
+          ...Object.keys(reads).filter((id) =>
+            f.observations.includes(reads[id].case),
+          ),
+        ]),
+      ].map((id) => {
         const item = reads[id],
           r = builds[item.case];
         const url = item.source_ref
@@ -319,10 +335,12 @@ export function report(
         return (
           '- ' +
           label(r.key) +
+          (item.case.startsWith('G') ? ' (prior pass)' : '') +
           ' · ' +
           filename +
           ' · ' +
           item.view +
+          (f.citations.includes(id) ? ' · cited' : ' · also inspected') +
           (item.removed ? ' · removed by Prow' : '')
         );
       });
@@ -330,7 +348,9 @@ export function report(
         ...details('Evidence and remaining questions', [
           'Stage — ' + f.stage + ' · ' + f.category.replaceAll('_', ' '),
           '',
-          'Evidence gap — ' + safe(f.gap),
+          ...(f.resolution === 'confirmed'
+            ? []
+            : ['Remaining uncertainty — ' + safe(f.gap)]),
           '',
           'Alternative considered — ' + safe(f.review),
           '',
@@ -339,10 +359,14 @@ export function report(
               '- ' +
               label(r.key) +
               ' · ' +
-              trends(r, {
-                ...batch.history,
-                ...Object.fromEntries(rows.map((x) => [x.key, x])),
-              }) +
+              (r.baseline_search ??
+                trends(r, {
+                  ...batch.history,
+                  ...Object.fromEntries(
+                    Object.values(builds).map((x) => [x.key, x]),
+                  ),
+                  ...Object.fromEntries(rows.map((x) => [x.key, x])),
+                })) +
               ' · Test source ' +
               (r.revision?.sha
                 ? '[checkout](https://github.com/redhat-developer/rhdh/commit/' +
@@ -411,7 +435,7 @@ export function report(
   );
   if (stats?.calls)
     lines.push(
-      ...details('Agent diagnostics for selected passes', [
+      ...details('Agent diagnostics across passes', [
         stats.calls +
           ' calls · ' +
           stats.requests +

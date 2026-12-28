@@ -24,7 +24,7 @@ import {
 } from './prow.ts';
 import { readResult, type Reads, type Finding } from './validate.ts';
 import { lookup, changes } from './related.ts';
-import { enrich, previous, snapshot } from './quality.ts';
+import { backfill, enrich, previous, snapshot } from './quality.ts';
 import { report, daily } from './report.ts';
 export { report };
 
@@ -118,10 +118,17 @@ export function plan(rows: Run[], history: History) {
   }
   return builds;
 }
-export function prepare(folder: string, builds: Builds, draft?: Finding[]) {
+export function prepare(
+  folder: string,
+  builds: Builds,
+  draft?: Finding[],
+  priorReads?: Reads,
+  followup = false,
+) {
   const target = join(folder, 'target');
   dump(join(target, 'evidence.json'), {
     builds,
+    ...(priorReads ? { prior_reads: Object.values(priorReads), followup } : {}),
     ...(draft ? { review_draft: draft.map(({ citations, ...f }) => f) } : {}),
   });
   for (const file of ['artifacts.ts', 'inspectors.ts', 'discovery.ts']) {
@@ -177,7 +184,9 @@ export function metrics(output: string) {
 export function checkpoint(batch: Batch, findings: Finding[]) {
   const { history, builds, rows } = batch;
   const unresolved = new Set(
-    findings.filter((f) => !f.citations.length).flatMap((f) => f.observations),
+    findings
+      .filter((f) => !f.citations.length || f.resolution === 'continue')
+      .flatMap((f) => f.observations),
   );
   const waiting = new Set(
     Object.entries(builds)
@@ -252,31 +261,65 @@ function currentBatch(folder: string): Batch {
 function branches(builds: Builds) {
   return [...new Set(Object.values(builds).map((b) => b.branch))];
 }
+// A second reading of the same file is corroboration, not a new line of inquiry.
+export function challenge(
+  findings: Finding[],
+  reads: Reads,
+  draft: Reads,
+  builds: Builds,
+) {
+  for (const f of findings) {
+    if (f.resolution !== 'blocked') continue;
+    for (const id of f.observations) {
+      const green = builds[id].last_green;
+      const prior = Object.values(draft).filter((r) => r.case === id);
+      const cited = f.citations
+        .map((k) => reads[k])
+        .filter((r) => r.bytes > 0 && !r.removed && r.view !== 'video');
+      const expanded = cited.some(
+        (r) =>
+          r.case === id &&
+          r.path &&
+          !prior.some(
+            (p) => p.path === r.path && p.source_ref === r.source_ref,
+          ),
+      );
+      if (!expanded && !(green && cited.some((r) => r.case === green))) {
+        f.resolution = 'continue';
+        f.probe =
+          (green
+            ? 'Compare the earlier passing build and inspect independent evidence. '
+            : 'Search for independent evidence beyond the prior reads. ') +
+          f.probe.slice(0, 250);
+        break;
+      }
+    }
+  }
+}
 export function assemble(folder: string, batch: Batch) {
   const result: Result = { findings: [], reads: {}, metrics: metrics(folder) };
   batch.review = {};
   for (const branch of branches(batch.builds)) {
     const path = (pass: string) =>
       join(folder, pass + '-' + branch, 'result.json');
-    const chosen = existsSync(path('review'))
-      ? 'review'
-      : existsSync(path('investigate'))
-        ? 'investigate'
-        : '';
-    batch.review[branch] =
-      chosen === 'review'
-        ? 'Reviewed'
-        : chosen
-          ? 'Review unavailable'
-          : 'Investigation unavailable';
-    if (!chosen) continue;
-    const data: Result = JSON.parse(readFileSync(path(chosen), 'utf8'));
-    result.findings.push(...data.findings);
-    Object.assign(result.reads, data.reads);
-    for (const key of Object.keys(
-      result.metrics,
-    ) as (keyof Result['metrics'])[])
-      result.metrics[key] += data.metrics[key];
+    const passes = ['investigate', 'review', 'followup'].filter((p) =>
+      existsSync(path(p)),
+    );
+    batch.review[branch] = [
+      'Investigation unavailable',
+      'Review unavailable',
+      'Reviewed',
+      'Reviewed with follow-up',
+    ][passes.length];
+    for (const pass of passes) {
+      const data: Result = JSON.parse(readFileSync(path(pass), 'utf8'));
+      if (pass === passes.at(-1)) result.findings.push(...data.findings);
+      Object.assign(result.reads, data.reads);
+      for (const key of Object.keys(
+        result.metrics,
+      ) as (keyof Result['metrics'])[])
+        result.metrics[key] += data.metrics[key];
+    }
   }
   return result;
 }
@@ -310,6 +353,8 @@ export async function finish(folder: string, output?: string, combine = false) {
     uncertainty: f.gap,
     next: f.next_check,
     builds: f.observations.map((id) => prow + builds[id].key),
+    resolution: f.resolution,
+    probe: f.probe,
     jira_checked: false,
   }));
   if (combine) writeFileSync(join(folder, 'daily.md'), daily(batch, state));
@@ -400,19 +445,67 @@ async function main() {
     case 'stage': {
       const branch = process.env.BRANCH!;
       const selected = split(currentBatch(folder).builds, branch);
-      const draft =
-        process.env.PASS === 'review'
-          ? JSON.parse(
-              readFileSync(join(folder, 'draft', 'result.json'), 'utf8'),
-            ).findings
-          : undefined;
-      return prepare(folder, selected, draft);
+      const prior = (name: string): Result =>
+        JSON.parse(readFileSync(join(folder, name, 'result.json'), 'utf8'));
+      if (process.env.PASS === 'investigate') return prepare(folder, selected);
+      const draft = prior('draft');
+      if (process.env.PASS === 'review')
+        return prepare(folder, selected, draft.findings, draft.reads);
+      const review = prior('review');
+      const open = new Set(
+        review.findings
+          .filter((f) => f.resolution === 'continue')
+          .flatMap((f) => f.observations),
+      );
+      // Include entire connected groups so no sibling diagnosis is discarded.
+      for (let n = -1; n !== open.size; ) {
+        n = open.size;
+        for (const f of review.findings)
+          if (f.observations.some((id) => open.has(id)))
+            for (const id of f.observations) open.add(id);
+      }
+      if (!open.size) return;
+      for (const id of [...open])
+        if (selected[id].last_green) open.add(selected[id].last_green!);
+      const subset = Object.fromEntries(
+        Object.entries(selected).filter(([id]) => open.has(id)),
+      );
+      const priorReads = Object.fromEntries(
+        Object.entries({ ...draft.reads, ...review.reads }).filter(([, r]) =>
+          open.has(r.case),
+        ),
+      );
+      prepare(
+        folder,
+        subset,
+        review.findings.filter((f) => open.has(f.observations[0])),
+        priorReads,
+        true,
+      );
+      return appendFileSync(process.env.GITHUB_OUTPUT!, 'needed=true\n');
     }
     case 'verify': {
-      const selected = split(currentBatch(folder).builds, process.env.BRANCH!);
+      const selected: Builds = JSON.parse(
+        readFileSync(join(folder, 'target', 'evidence.json'), 'utf8'),
+      ).builds;
       const last = latest(args.output);
+      const result = readResult(last, selected);
+      if (process.env.PASS === 'review') {
+        const draft: Result = JSON.parse(
+          readFileSync(join(folder, 'draft', 'result.json'), 'utf8'),
+        );
+        challenge(result.findings, result.reads, draft.reads, selected);
+      }
+      if (process.env.PASS === 'followup') {
+        const prior: Result = JSON.parse(
+          readFileSync(join(folder, 'review', 'result.json'), 'utf8'),
+        );
+        result.findings.push(
+          ...prior.findings.filter((f) => !selected[f.observations[0]]),
+        );
+      }
       return dump(join(folder, 'result.json'), {
-        ...readResult(last, selected),
+        ...result,
         metrics: metrics(last),
       });
     }
@@ -464,7 +557,10 @@ async function main() {
     rows = await collect(jobs, args.url, history, now - 3 * day);
     if (args.quality) await enrich(rows, history);
     builds = plan(rows, history);
-    if (args.quality) await changes(builds);
+    if (args.quality) {
+      await backfill(builds);
+      await changes(builds);
+    }
   }
   dump(join(folder, 'batch.json'), {
     history,

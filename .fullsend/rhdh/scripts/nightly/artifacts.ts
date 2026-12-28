@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { listing, overview, removed } from './discovery.ts';
 export { removed };
 import { parseArgs, promisify } from 'node:util';
-import { ansi, clean, failedTests, progress, timeline } from './inspectors.ts';
+import { ansi, clean, junitSummary, progress, timeline } from './inspectors.ts';
 
 const store = 'https://storage.googleapis.com',
   bucket = 'test-platform-results-public';
@@ -397,8 +397,9 @@ export class Browser {
     }
     const body = data.toString();
     if (args.view === 'junit') {
-      const failures = failedTests(body);
+      const { failed: failures, totals } = junitSummary(body);
       return {
+        totals,
         count: failures.length,
         tests: failures.slice(args.skip, args.skip + 30),
       };

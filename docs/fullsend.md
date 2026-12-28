@@ -142,6 +142,19 @@ cause a 72-hour replay. Rejected analyses and failures without any cited
 reads remain eligible for retry. Each new failed build gets its own review
 even when an earlier failure looks similar.
 
+### Diagnosis and follow-up
+
+For a failure without a comparison, look up to 14 builds and 14 days back
+for a passing run of the exact job. Comparisons stay outside batch counts
+and scheduled checkpoints. Reviewers see the earlier read inventory and
+must cite their own observations. A finding records a confirmed cause,
+a concrete blocker or a question needing more investigation. A blocked
+review citing only previously inspected paths without a green comparison
+automatically receives another pass. Fullsend revisits only open findings
+and linked builds. A still-open finding stays eligible for scheduled retry
+within the discovery window. Reports combine reads across passes and
+distinguish cited evidence from other inspections.
+
 ### Quality and reporting
 
 Outside dry runs, the collector checks checkout metadata and surveys XML

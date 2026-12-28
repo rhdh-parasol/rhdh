@@ -27,6 +27,7 @@ export type Run = {
     next: string;
   }[];
   prior?: string;
+  baseline_search?: string;
   quality?: ReturnType<typeof import('./quality.ts').snapshot>;
   changes?: { from: string; to: string; files: string[]; commits: number };
 };
@@ -198,10 +199,13 @@ export async function* discover(
   since: number,
   done: Set<string>,
   read: Read = getJson,
+  before?: string,
 ): AsyncGenerator<Run> {
   const ids = build ? [build] : await list(job, read);
   if (!ids.length) yield { key: job, status: 'NO_BUILDS' };
-  for (const id of ids) {
+  for (const id of before
+    ? ids.filter((id) => BigInt(id) < BigInt(before)).slice(0, 14)
+    : ids) {
     const key = job + '/' + id;
     if (done.has(key)) continue;
     const base = storage + '/' + bucket + '/logs/' + key + '/';

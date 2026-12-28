@@ -232,8 +232,78 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  report:
+  followup:
     needs: [discover, investigate, review]
+    if: >-
+      !cancelled() && needs.discover.result == 'success' &&
+      needs.discover.outputs.branches != '[]' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        branch: ${{ fromJSON(needs.discover.outputs.branches || '[]') }}
+    env:
+      BRANCH: ${{ matrix.branch }}
+      PASS: followup
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
+      - name: Select unresolved investigations
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name investigation-plan --dir nightly
+          gh run download "$GITHUB_RUN_ID" --name "investigate-$BRANCH" --dir nightly/draft
+          gh run download "$GITHUB_RUN_ID" --name "review-$BRANCH" --dir nightly/review
+          node "$NIGHTLY/triage.ts" stage
+      - name: Restrict this run's artifacts to the validated report
+        if: steps.select.outputs.needed == 'true'
+        run: node "$NIGHTLY/triage.ts" configure
+
+      - name: Investigate outstanding evidence with Fullsend
+        if: steps.select.outputs.needed == 'true'
+        id: diagnose
+        uses: fullsend-ai/fullsend@d11de3ea0dde5aa652110b6716c19e000c426df7 # v0.57.1
+        env:
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          CLOUD_ML_REGION: ${{ vars.FULLSEND_GCP_REGION }}
+        with:
+          agent: e2e-triage
+          role: triage
+          version: v0.57.1
+          fullsend-dir: .fullsend
+          target-repo: nightly/target
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+
+      - name: Validate branch evidence
+        if: steps.select.outputs.needed == 'true'
+        run: node "$NIGHTLY/triage.ts" verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.select.outputs.needed == 'true'
+        with:
+          name: ${{ env.PASS }}-${{ matrix.branch }}
+          path: nightly/result.json
+          overwrite: true
+          retention-days: 1
+          if-no-files-found: error
+
+  report:
+    needs: [discover, investigate, review, followup]
     if: "!cancelled() && needs.discover.result == 'success'"
     runs-on: ubuntu-24.04
     permissions:
@@ -257,7 +327,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name investigation-plan --dir nightly
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate --jq '.artifacts[].name' > artifacts.txt
           while read -r name; do
-            if [[ "$name" =~ ^(investigate|review)-(main|release-[0-9]+(\.[0-9]+)*)$ ]]; then
+            if [[ "$name" =~ ^(investigate|review|followup)-(main|release-[0-9]+(\.[0-9]+)*)$ ]]; then
               gh run download "$GITHUB_RUN_ID" --name "$name" --dir "nightly/$name"
             fi
           done < artifacts.txt

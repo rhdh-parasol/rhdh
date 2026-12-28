@@ -32,6 +32,26 @@ assumptions, inspect the underlying evidence afresh and return a complete
 replacement using only your own read IDs. Correct unsupported claims and
 downgrade confidence when alternatives cannot be ruled out.
 
+A timeout, status code or failed command describes the symptom. Trace the
+sequence back to the earliest supported cause. Actively try to disprove it.
+Explore the actual artifact tree for independent evidence. When a comparison
+could distinguish explanations, inspect the supplied earlier passing build.
+Use prior_reads to see what previous passes covered. A different view of the
+same log may add context but is not an independent source. Inspect promising
+unread artifacts now. Do not defer work you can perform to a human.
+
+For every finding supply resolution and probe. Use confirmed only for a
+supported cause and describe the evidence that rules out the strongest rival
+in probe. Use blocked only after exhausting useful available evidence. Name
+the specific missing evidence or external access needed and what you tried.
+Use continue when an accessible lead remains. Describe the precise artifact
+or comparison and question in probe. A reviewer must return continue for
+unfinished investigation, even when the symptom is proven. When followup
+is true pursue those probes with fresh reads, cite them and return complete
+findings for the supplied builds. Remaining continue findings are retried.
+Do not treat a missing final report as proof of success or failure. The junit
+view returns totals and only lists failures. Zero failures can mean many passes.
+
 Write a plain-language title and impact for a release lead. Keep F and G
 identifiers in structured fields. State observed facts in evidence, the
 best supported explanation in cause, the strongest alternative you checked

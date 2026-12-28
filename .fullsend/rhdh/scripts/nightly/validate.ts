@@ -16,6 +16,8 @@ import { sensitive } from './inspectors.ts';
 import type { Builds } from './prow.ts';
 
 export type Finding = {
+  resolution: 'confirmed' | 'blocked' | 'continue';
+  probe: string;
   title: string;
   impact: string;
   priority: string;
@@ -105,6 +107,11 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       new Set(finding.observations.map((id) => builds[id]?.branch)).size !== 1
     )
       throw Error('Mixed branches');
+    if (
+      finding.resolution === 'confirmed' &&
+      (finding.category === 'unknown' || finding.confidence === 'low')
+    )
+      throw Error('Unconfirmed cause');
     const inspected = new Set<string>();
     for (const id of finding.citations) {
       if (!Object.hasOwn(reads, id))
@@ -125,6 +132,7 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       required.delete(key);
     }
     for (const value of [
+      finding.probe,
       finding.cause,
       finding.evidence,
       finding.next_check,
@@ -156,7 +164,7 @@ if (import.meta.main) {
     readResult('output', builds);
   } catch {
     console.error(
-      'Check schema, coverage of every F, sensitive text and exact citation IDs from this iteration. Each diagnosis needs artifact contents. Use the helper again if a read is missing.',
+      'Use blocked or continue for uncertain causes. Check schema, coverage of every F, sensitive text and exact citation IDs from this iteration. Each diagnosis needs artifact contents. Use the helper again if a read is missing.',
     );
     process.exitCode = 1;
   }

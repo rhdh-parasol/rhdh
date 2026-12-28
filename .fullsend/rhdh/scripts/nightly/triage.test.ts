@@ -31,6 +31,8 @@ const job = prefix + 'main-e2e-ocp-helm-nightly',
   key = job + '/' + build;
 const row: Run = { key, status: 'FAILURE', start: 100 };
 const finding: Finding = {
+  resolution: 'blocked',
+  probe: 'No other measurements available',
   title: 'Runtime validation timed out',
   impact: 'Incomplete testing',
   owner: 'QE automation',
@@ -550,4 +552,110 @@ test('diagnoses cannot group observations across branches', () => {
       ),
     /Mixed branches/,
   );
+});
+test('repeated blocked diagnosis triggers deeper investigation and stays retryable', async () => {
+  const { challenge } = await import('./triage.ts');
+  const blocked = { ...finding };
+  challenge([blocked], reads, reads, builds);
+  assert.equal(blocked.resolution, 'continue');
+  assert.equal(checkpoint(testBatch, [blocked])[key].status, 'RETRY');
+  const expanded = { ...finding };
+  challenge(
+    [expanded],
+    {
+      [finding.citations[0]]: {
+        ...reads[finding.citations[0]],
+        path: 'new/log',
+      },
+    },
+    reads,
+    builds,
+  );
+  assert.equal(expanded.resolution, 'blocked');
+  assert.throws(() =>
+    validate(
+      {
+        findings: [{ ...finding, resolution: 'confirmed', confidence: 'low' }],
+      },
+      builds,
+      reads,
+    ),
+  );
+});
+test('comparison lookup scopes prior successes to exact job and earlier time', async () => {
+  const { backfill } = await import('./quality.ts');
+  const selected = plan([row], {});
+  const good = {
+    ...row,
+    key: job + '/2133412557669535744',
+    status: 'SUCCESS',
+    start: 90,
+  };
+  await backfill(
+    selected,
+    async function* (name, single, since, done, read, before) {
+      assert.equal(name, job);
+      assert.equal(before, build);
+      yield { ...good, start: 101 };
+      yield { ...good, key: good.key.replace('main', 'release-1.10') };
+      yield good;
+    },
+    async () => {},
+  );
+  assert.equal(selected.F1.last_green, 'G1');
+  assert.equal(selected.G1.key, good.key);
+});
+test('JUnit summary distinguishes passing cases from missing results', async () => {
+  const { junitSummary } = await import('./inspectors.ts');
+  assert.deepEqual(
+    junitSummary(
+      '<testsuite><testcase/><testcase><skipped/></testcase><testcase><failure/></testcase></testsuite>',
+    ).totals,
+    { total: 3, passed: 1, skipped: 1, failed: 1 },
+  );
+});
+test('follow-up stage isolates open findings and carries earlier reads', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'followup-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const selected = plan(
+    [row, { ...row, key: job + '/2133412557669535744' }],
+    {},
+  );
+  writeFileSync(
+    join(folder, 'batch.json'),
+    JSON.stringify({ ...testBatch, builds: selected }),
+  );
+  for (const pass of ['review', 'draft']) {
+    mkdirSync(join(folder, pass));
+    writeFileSync(
+      join(folder, pass, 'result.json'),
+      JSON.stringify({
+        reads,
+        findings: [
+          { ...finding, resolution: 'continue' },
+          { ...finding, observations: ['F2'] },
+        ],
+      }),
+    );
+  }
+  execFileSync(
+    process.execPath,
+    [join(import.meta.dirname, 'triage.ts'), 'stage', '--folder', folder],
+    {
+      env: {
+        ...process.env,
+        PASS: 'followup',
+        BRANCH: 'main',
+        GITHUB_OUTPUT: join(folder, 'outputs'),
+      },
+      stdio: 'pipe',
+    },
+  );
+  const target = JSON.parse(
+    readFileSync(join(folder, 'target/evidence.json'), 'utf8'),
+  );
+  assert.deepEqual(Object.keys(target.builds), ['F1']);
+  assert.equal(target.prior_reads.length, 1);
+  assert.equal(target.followup, true);
+  assert.equal(target.review_draft.length, 1);
 });

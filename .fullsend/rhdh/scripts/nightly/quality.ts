@@ -7,6 +7,8 @@ import {
   parseUrl,
   prow,
   pooled,
+  discover,
+  type Builds,
   type Run,
   type History,
 } from './prow.ts';
@@ -329,6 +331,53 @@ export async function enrich(rows: Run[], history: History) {
   });
   const all = [...Object.values(history), ...rows];
   for (const row of candidates) compare(row, previous(row, all));
+}
+// Comparison builds are context only. Never checkpoint them as processed work.
+export async function backfill(
+  builds: Builds,
+  search = discover,
+  inspect = survey,
+) {
+  const missing = Object.entries(builds).filter(
+    ([id, b]) => id.startsWith('F') && !b.last_green,
+  );
+  await pooled(missing, 4, async ([id, b]) => {
+    const [job, before] = b.key.split('/');
+    b.baseline_search = 'No pass found within 14 earlier builds or 14 days';
+    try {
+      for await (const past of search(
+        job,
+        undefined,
+        b.start! - 14 * 86400,
+        new Set(),
+        undefined,
+        before,
+      )) {
+        if (
+          past.status !== 'SUCCESS' ||
+          !(past.start! < b.start!) ||
+          !past.key.startsWith(job + '/')
+        )
+          continue;
+        await inspect(past);
+        b.last_green = 'G' + id.slice(1);
+        builds[b.last_green] = {
+          key: past.key,
+          branch: b.branch,
+          start: past.start,
+          end: past.end,
+          status: past.status,
+          revision: past.revision,
+          quality: snapshot(past),
+        };
+        delete b.baseline_search;
+        break;
+      }
+    } catch {
+      b.baseline_search = 'Earlier build lookup incomplete';
+    }
+    return [];
+  });
 }
 export function snapshot(row: Run) {
   const i = row.inventory;

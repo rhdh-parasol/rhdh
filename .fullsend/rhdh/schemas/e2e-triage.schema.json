@@ -28,7 +28,9 @@
           "review",
           "stage",
           "priority",
-          "action"
+          "action",
+          "resolution",
+          "probe"
         ],
         "properties": {
           "observations": {
@@ -136,6 +138,18 @@
               "FIX_IN_PROGRESS",
               "UPDATE_EXISTING"
             ]
+          },
+          "resolution": {
+            "enum": [
+              "confirmed",
+              "blocked",
+              "continue"
+            ]
+          },
+          "probe": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 360
           }
         }
       }

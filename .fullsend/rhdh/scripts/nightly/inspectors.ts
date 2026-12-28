@@ -12,7 +12,9 @@ export function clean(raw: unknown) {
 }
 
 type FailedTest = { spec: string; name: string; error: string };
-export function failedTests(xml: string) {
+export function junitSummary(xml: string) {
+  const totals = { total: 0, skipped: 0, failed: 0, passed: 0 };
+  let skipped = false;
   const failed: FailedTest[] = [];
   const parser = new SaxesParser();
   let test: FailedTest | undefined;
@@ -22,12 +24,16 @@ export function failedTests(xml: string) {
     throw Error('Unexpected document type');
   });
   parser.on('opentag', ({ name, attributes }) => {
-    if (name === 'testcase')
+    if (name === 'skipped' && test) skipped = true;
+    if (name === 'testcase') {
+      totals.total++;
+      skipped = false;
       test = {
         spec: clean(attributes.classname),
         name: clean(attributes.name),
         error: '',
       };
+    }
     if (test && (name === 'failure' || name === 'error')) {
       failure = true;
       test.error = clean(attributes.message);
@@ -46,10 +52,18 @@ export function failedTests(xml: string) {
       failure = false;
       test = undefined;
     }
-    if (name === 'testcase') test = undefined;
+    if (name === 'testcase') {
+      if (test && skipped) totals.skipped++;
+      test = undefined;
+    }
   });
   parser.write(xml).close();
-  return failed;
+  totals.failed = failed.length;
+  totals.passed = totals.total - totals.failed - totals.skipped;
+  return { totals, failed };
+}
+export function failedTests(xml: string) {
+  return junitSummary(xml).failed;
 }
 
 type Timeline = {
