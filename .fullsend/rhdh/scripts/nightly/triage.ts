@@ -98,7 +98,7 @@ export function plan(rows: Run[], history: History) {
 export function prepare(folder: string, builds: Builds) {
   const target = join(folder, 'target');
   dump(join(target, 'evidence.json'), { builds });
-  for (const file of ['artifacts.ts', 'inspectors.ts']) {
+  for (const file of ['artifacts.ts', 'inspectors.ts', 'discovery.ts']) {
     cpSync(join(import.meta.dirname, file), join(target, file));
   }
   // Keep runner dependencies and credentials outside the sandbox. Only the
@@ -130,11 +130,44 @@ function counts(rows: Run[]) {
     totals.set(status, (totals.get(status) ?? 0) + 1);
   return [...totals].map(([status, n]) => status + ' ' + n).join(' · ');
 }
+export function metrics(output: string) {
+  const path = join(output, 'metrics.jsonl');
+  const totals = {
+    calls: 0,
+    requests: 0,
+    hits: 0,
+    bytes: 0,
+    metadata_ms: 0,
+    download_ms: 0,
+    trace_open_ms: 0,
+    elapsed_ms: 0,
+    failures: 0,
+  };
+  if (!existsSync(path)) return totals;
+  const lines = readFileSync(path, 'utf8').trim().split('\n');
+  for (const line of lines) {
+    if (!line) continue;
+    const row = JSON.parse(line);
+    for (const key of Object.keys(totals) as (keyof typeof totals)[]) {
+      if (key === 'calls') continue;
+      if (
+        !Number.isSafeInteger(row[key]) ||
+        row[key] < 0 ||
+        row[key] > 100000000
+      )
+        throw Error('Invalid helper metrics');
+      totals[key] += row[key];
+    }
+    totals.calls++;
+  }
+  return totals;
+}
 export function report(
   batch: Batch,
   findings: Finding[],
   reads: Reads,
   related: Lookup | null,
+  stats?: ReturnType<typeof metrics>,
 ) {
   const { rows, builds } = batch;
   const lines = [
@@ -170,6 +203,31 @@ export function report(
     );
   }
   lines.push(...summary(related));
+  if (stats?.calls)
+    lines.push(
+      '',
+      '### Artifact helper performance',
+      '',
+      stats.calls +
+        ' calls · ' +
+        stats.requests +
+        ' requests · ' +
+        stats.hits +
+        ' cache hits · ' +
+        stats.bytes +
+        ' response bytes · ' +
+        stats.failures +
+        ' failed requests',
+      '',
+      stats.elapsed_ms +
+        ' ms across helper calls. Cumulative request time includes ' +
+        stats.metadata_ms +
+        ' ms for discovery and ' +
+        stats.download_ms +
+        ' ms for downloads. Trace opens took ' +
+        stats.trace_open_ms +
+        ' ms. Parallel requests can overlap.',
+    );
   if (Object.keys(reads).length) {
     lines.push(
       '',
@@ -258,8 +316,10 @@ export async function finish(folder: string, output?: string) {
     readFileSync(join(folder, 'batch.json'), 'utf8'),
   );
   const { rows, builds, job_count } = batch;
-  const { findings, reads } = output
-    ? readResult(latest(output), builds)
+  const iteration = output ? latest(output) : undefined;
+  const stats = iteration ? metrics(iteration) : undefined;
+  const { findings, reads } = iteration
+    ? readResult(iteration, builds)
     : { findings: [], reads: {} };
   const related =
     output && batch.related_prs ? await lookup(builds, findings) : null;
@@ -271,11 +331,12 @@ export async function finish(folder: string, output?: string) {
     builds,
     findings,
     reads,
+    metrics: stats,
     related,
   });
   writeFileSync(
     join(folder, 'summary.md'),
-    report(batch, findings, reads, related),
+    report(batch, findings, reads, related, stats),
   );
 }
 function restore(folder: string) {

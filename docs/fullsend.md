@@ -145,8 +145,24 @@ even when an earlier failure looks similar.
 The agent chooses which evidence to examine, how to compare builds and when
 to stop. There is no required layout under the Prow build prefix.
 The [artifact helper](../.fullsend/rhdh/scripts/nightly/artifacts.ts)
-lists one directory or searches one page of object metadata recursively.
-Both operations read names and sizes only. Content reads select exact files
+discovers paths without downloading object contents. The `overview` command
+samples three levels, up to ten directories and 16 children per directory.
+Use `ls` to expand a directory, including infrastructure diagnostics.
+A recursive `find --match` scans a single page. For large trees, use
+`find --glob` to filter at storage. The helper follows up to eight pages per
+call, even when a page is empty. Follow `next_skip` within the window and
+then `next_page`. Narrow the folder if the 100-page limit is reached.
+
+Glob results group objects by size and GCS checksum within the selected
+window. Test-named paths take priority. Up to three alternative locations
+are shown. Objects without checksums stay separate. Known Prow removal
+notices are counted separately. Add `--raw` to see every matching path.
+Identical bytes can belong to different tests. The agent verifies the
+cause against each affected build before grouping similar failures.
+
+Content reads select up to four distinct files from one build per command
+with shared options. The helper downloads them concurrently within its budget
+and returns individual results in input order. Reads can select exact files
 and byte ranges. A server may decompress a file and ignore the requested
 range. The helper then caches the bounded response and returns only the
 requested slice. The agent can inspect text, JUnit reports, timing data and
@@ -155,7 +171,7 @@ Source lookups read public RHDH files at a specified commit or branch tip.
 A branch tip may differ from the revision under test.
 
 The helper caches selections within the batch. Individual ranges are limited
-to 4 MiB. A selected Playwright trace can use up to 24 MiB. The investigation
+to 4 MiB. A selected Playwright trace or WebM can use up to 24 MiB. The investigation
 shares a 48 MiB transfer budget and up to 140 cached requests.
 An unavailable or redacted artifact is a gap in the evidence. A diagnosis
 requires a build artifact citation for every affected F. Multiple causes
@@ -165,6 +181,16 @@ the interpretation is correct. The runner also looks for exact build,
 deployment and spec references in open core PRs on the affected branch.
 PR descriptions stay outside the agent. Transcript uploads are disabled.
 Only reports and scheduled state are published as workflow artifacts.
+
+### Helper performance
+
+The Markdown and JSON reports summarize the final iteration's helper calls,
+storage requests, cache hits, response bytes, request failures and elapsed
+times. Parallel request durations can overlap. Response bytes count successful
+fetches before local slicing. Timings exclude model reasoning, CLI startup
+and subsequent native Playwright commands. Only aggregate numbers are
+published. Images reuse a private local file. A selected WebM is cached
+for local access. Downloading a video alone cannot support a diagnosis.
 
 ### Inspect a Playwright trace
 
@@ -213,6 +239,10 @@ the file and folder arguments with paths from the listing.
 
 ```bash
 helper="$out/target/artifacts.ts"
+node "$helper" overview F1
+node "$helper" find F1 --glob '**/*.zip'
+node "$helper" find F1 --glob '**/*.png' --raw
+node "$helper" read F1 started.json finished.json
 node "$helper" ls F1
 node "$helper" ls F1 artifacts
 node "$helper" find F1 artifacts --match .png --page 1
@@ -227,7 +257,7 @@ and substitute your action number for `2`. Use the returned directory only
 after a successful open.
 
 ```bash
-node "$helper" find F1 --match .zip
+node "$helper" find F1 --glob '**/*.zip'
 node "$helper" read F1 'path/from/listing.zip' --view trace
 cd '<content.directory>'
 playwright trace actions --errors-only

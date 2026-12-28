@@ -13,7 +13,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseArgs } from 'node:util';
+import { listing, overview, removed } from './discovery.ts';
+export { removed };
+import { parseArgs, promisify } from 'node:util';
 import { ansi, clean, failedTests, progress, timeline } from './inspectors.ts';
 
 const store = 'https://storage.googleapis.com',
@@ -24,10 +26,8 @@ export const limit = 4 * 1024 * 1024;
 export const traceLimit = 24 * 1024 * 1024;
 const privatePath =
   /(?:^|\/)(?:secrets?|kubeconfig|audit-logs?|credentials|private[-_]key)(?:[./_-]|$)|[.](?:pem|key|p12)$/i;
-export const removed =
-  'This file contained potentially sensitive information and has been removed.';
 const notice = 'Public file removed by Prow. No contents available.';
-export const views = ['text', 'image', 'junit', 'timing', 'trace'];
+export const views = ['text', 'image', 'junit', 'timing', 'trace', 'video'];
 export type Selection = {
   view: string;
   match: string;
@@ -73,7 +73,7 @@ function encode(path: string) {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 type Span = { start: number; length: number };
-export function download(url: string, cap: number, span?: Span) {
+export async function download(url: string, cap: number, span?: Span) {
   // Fullsend allows only the image's proxy-aware curl for public evidence.
   const args = [
     '--disable',
@@ -98,11 +98,15 @@ export function download(url: string, cap: number, span?: Span) {
         ? String(span.start)
         : span.start + '-' + (span.start + span.length - 1),
     );
-  const result = childProcess.execFileSync('curl', [...args, url], {
-    maxBuffer: cap + 3,
-    timeout: 60000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const { stdout: result } = await promisify(childProcess.execFile)(
+    'curl',
+    [...args, url],
+    {
+      maxBuffer: cap + 3,
+      timeout: 60000,
+      encoding: 'buffer',
+    },
+  );
   const code = result.subarray(-3).toString();
   if (!['200', '206'].includes(code)) throw Error('Unexpected HTTP response');
   return { data: result.subarray(0, -3), partial: code === '206' };
@@ -121,13 +125,27 @@ export class Browser {
   root: string;
   cache: string;
   output: string;
-  fetch: typeof download;
+  fetch: (
+    ...args: Parameters<typeof download>
+  ) => ReturnType<typeof download> | Awaited<ReturnType<typeof download>>;
+  reserved = 0;
+  pending = 0;
+  waiters = new Set<() => void>();
+  stats = {
+    requests: 0,
+    hits: 0,
+    bytes: 0,
+    metadata_ms: 0,
+    download_ms: 0,
+    trace_open_ms: 0,
+    failures: 0,
+  };
   constructor(
     id: string,
     build: { key: string; branch: string },
     cache: string,
     output: string,
-    fetch = download,
+    fetch: Browser['fetch'] = download,
   ) {
     this.id = id;
     this.build = build;
@@ -141,76 +159,105 @@ export class Browser {
   cached(url: string) {
     return join(this.cache, digest(url + '#whole'));
   }
-  request(url: string, cap: number, span?: Span) {
+  async request(url: string, cap: number, span?: Span): Promise<Buffer> {
     // GCS can ignore Range when decompressing an object. Only HTTP 206
     // has already been sliced. Retain a bounded 200 for subsequent ranges.
     const whole = this.cached(url);
-    if (existsSync(whole)) return portion(readFileSync(whole), span);
+    if (existsSync(whole)) {
+      this.stats.hits++;
+      return portion(readFileSync(whole), span);
+    }
     const part = join(this.cache, digest(url + '#' + JSON.stringify(span)));
-    if (existsSync(part)) return readFileSync(part);
+    if (existsSync(part)) {
+      this.stats.hits++;
+      return readFileSync(part);
+    }
     const files = readdirSync(this.cache, { withFileTypes: true }).filter(
       (entry) => entry.isFile(),
     );
     const available =
       budget -
+      this.reserved -
       files.reduce((n, f) => n + statSync(join(this.cache, f.name)).size, 0);
-    if (files.length >= 140 || available <= 0 || (span && available < cap))
+    // Wait for actual response sizes instead of rejecting a small file
+    // because another in-flight request reserved its maximum allowance.
+    if (this.reserved && available < (span ? limit : cap)) {
+      await new Promise<void>((resolve) => this.waiters.add(resolve));
+      return this.request(url, cap, span);
+    }
+    if (
+      files.length + this.pending >= 140 ||
+      available <= 0 ||
+      (span && available < cap)
+    )
       throw Error('Investigation transfer budget exhausted');
     const max = Math.min(available, span ? limit : cap);
-    const { data, partial } = this.fetch(url, max, span);
-    if (data.length > max || (partial && (!span || data.length > cap)))
-      throw Error('Invalid range response');
-    const temp = join(this.cache, randomUUID());
-    writeFileSync(temp, data, { mode: 0o600, flag: 'wx' });
-    renameSync(temp, partial ? part : whole);
-    return partial ? data : portion(data, span);
+    this.reserved += max;
+    this.pending++;
+    this.stats.requests++;
+    const start = performance.now();
+    try {
+      const { data, partial } = await this.fetch(url, max, span);
+      this.stats.bytes += data.length;
+      if (data.length > max || (partial && (!span || data.length > cap)))
+        throw Error('Invalid range response');
+      const temp = join(this.cache, randomUUID());
+      writeFileSync(temp, data, { mode: 0o600, flag: 'wx' });
+      renameSync(temp, partial ? part : whole);
+      return partial ? data : portion(data, span);
+    } catch (error) {
+      this.stats.failures++;
+      throw error;
+    } finally {
+      this.reserved -= max;
+      this.pending--;
+      for (const notify of this.waiters) notify();
+      this.waiters.clear();
+      this.stats[
+        url.startsWith(store + '/storage/v1/') ? 'metadata_ms' : 'download_ms'
+      ] += Math.round(performance.now() - start);
+    }
   }
-  list(folder = '', recursive = false, match = '', page = 1, skip = 0) {
-    const prefix =
-      this.root + (folder ? relative(folder.replace(/\/+$/, '')) + '/' : '');
-    const params = new URLSearchParams({
-      prefix,
-      fields: 'prefixes,items(name,size),nextPageToken',
-      maxResults: '1000',
-    });
-    if (!recursive) params.set('delimiter', '/');
-    let result: {
-      prefixes?: string[];
-      items?: { name: string; size: string }[];
-      nextPageToken?: string;
-    } = {};
-    for (let i = 1; i <= page; i++) {
-      result = JSON.parse(
+  list(
+    folder = '',
+    recursive = false,
+    match = '',
+    page = 1,
+    skip = 0,
+    glob = '',
+    raw = false,
+  ) {
+    const dir = folder ? relative(folder.replace(/\/+$/, '')) + '/' : '';
+    return listing(
+      this.root,
+      dir,
+      recursive,
+      match,
+      page,
+      skip,
+      (params) =>
         this.request(
           store + '/storage/v1/b/' + bucket + '/o?' + params,
           2_000_000,
-        ).toString(),
-      );
-      if (i < page) {
-        if (!result.nextPageToken) throw Error('No further metadata page');
-        params.set('pageToken', result.nextPageToken);
-      }
-    }
-    const entries = [
-      ...(result.prefixes ?? []).map((name) => ({ name, size: null })),
-      ...(result.items ?? []),
-    ].filter((e) => e.name.startsWith(prefix));
-    const matches = entries
-      .map((e) => ({
-        path: e.name.slice(this.root.length),
-        bytes: e.size === null ? null : Number(e.size),
-      }))
-      .filter((e) => e.path.toLowerCase().includes(match.toLowerCase()));
-    return {
-      page,
-      more_pages: !!result.nextPageToken,
-      entries_on_page: entries.length,
-      matches: matches.length,
-      next_skip: matches.length > skip + 80 ? skip + 80 : null,
-      objects: matches.slice(skip, skip + 80),
-    };
+        ),
+      glob,
+      raw,
+    );
   }
-  open(args: Selection) {
+  async batch(paths: string[], args: Selection) {
+    if (paths.length > 4 || new Set(paths).size !== paths.length)
+      throw Error('Invalid selection');
+    return Promise.all(
+      paths.map(async (path) => {
+        try {
+          return { path, ...(await this.open({ ...args, path })) };
+        } catch {
+          return { path, unavailable: true };
+        }
+      }),
+    );
+  }
+  async open(args: Selection) {
     const { view, action, bytes, offset, tail } = args;
     const path = relative(args.path);
     if (privatePath.test(path)) throw Error('Sensitive object excluded');
@@ -224,29 +271,30 @@ export class Browser {
     )
       throw Error('Invalid view or range');
     if (
-      view === 'trace' &&
+      ['trace', 'video'].includes(view) &&
       (action !== 'read' || offset || tail || args.match || args.skip)
     )
-      throw Error('Select one complete trace from the build');
+      throw Error('Select one complete file from the build');
     const ref = action === 'source' ? args.revision || this.build.branch : '';
     if (args.revision && !/^[a-f0-9]{40}$/.test(args.revision))
       throw Error('Use a full commit SHA');
     const url = ref
       ? source + '/' + encodeURIComponent(ref) + '/' + encode(path)
       : store + '/' + bucket + '/' + encode(this.root + path);
-    const data =
-      view === 'trace'
-        ? this.request(url, traceLimit)
-        : this.request(url, bytes, {
-            start: tail ? -bytes : offset,
-            length: bytes,
-          });
+    const data = await (['trace', 'video'].includes(view)
+      ? this.request(url, traceLimit)
+      : this.request(url, bytes, {
+          start: tail ? -bytes : offset,
+          length: bytes,
+        }));
     const content =
       data.length <= 100 && data.toString().trim() === removed
         ? notice
         : view === 'trace'
           ? this.openTrace(url)
-          : this.render(data, args);
+          : view === 'video'
+            ? this.video(url, data)
+            : this.render(data, args);
     const record: Receipt = {
       case: this.id,
       path,
@@ -265,6 +313,15 @@ export class Browser {
     );
     return { cite, bytes: data.length, content };
   }
+  video(url: string, data: Buffer) {
+    if (data.subarray(0, 4).toString('hex') !== '1a45dfa3')
+      throw Error('Expected WebM');
+    const folder = join(this.cache, 'media');
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const file = join(folder, digest(url) + '.webm');
+    if (!existsSync(file)) linkSync(this.cached(url), file);
+    return { local_video: file };
+  }
   openTrace(url: string) {
     // Playwright scopes its state to the working directory and requires a
     // .zip suffix. Give each selection its own directory and reuse the bytes.
@@ -272,6 +329,7 @@ export class Browser {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const file = join(directory, 'trace.zip');
     if (!existsSync(file)) linkSync(this.cached(url), file);
+    const start = performance.now();
     const summary = childProcess.execFileSync(
       'playwright',
       ['trace', 'open', 'trace.zip'],
@@ -283,6 +341,7 @@ export class Browser {
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
+    this.stats.trace_open_ms += Math.round(performance.now() - start);
     return {
       directory,
       summary: summary.split('\n').map(clean).filter(Boolean),
@@ -297,8 +356,14 @@ export class Browser {
             ? '.jpg'
             : '';
       if (!ext) throw Error('Expected PNG or JPEG');
-      const name = join(this.cache, randomUUID() + ext);
-      writeFileSync(name, data, { mode: 0o600, flag: 'wx' });
+      const folder = join(this.cache, 'media');
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const name = join(
+        folder,
+        createHash('sha256').update(data).digest('hex') + ext,
+      );
+      if (!existsSync(name))
+        writeFileSync(name, data, { mode: 0o600, flag: 'wx' });
       return { inspect_with_Read: name };
     }
     const body = data.toString();
@@ -326,7 +391,7 @@ export class Browser {
   }
 }
 
-export function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2)) {
   const {
     positionals: [action, id, path = '', ...extra],
     values: v,
@@ -334,6 +399,8 @@ export function main(argv = process.argv.slice(2)) {
     args: argv,
     allowPositionals: true,
     options: {
+      glob: { type: 'string', default: '' },
+      raw: { type: 'boolean', default: false },
       match: { type: 'string', default: '' },
       page: { type: 'string', default: '1' },
       skip: { type: 'string', default: '0' },
@@ -351,15 +418,18 @@ export function main(argv = process.argv.slice(2)) {
   const page = Number(v.page),
     skip = Number(v.skip);
   if (
-    !['ls', 'find', 'source', 'read'].includes(action) ||
-    extra.length ||
+    !['ls', 'overview', 'find', 'source', 'read'].includes(action) ||
+    (extra.length && action !== 'read') ||
+    (v.glob && action !== 'find') ||
+    (v.raw && !v.glob) ||
     !Object.hasOwn(builds, id) ||
     !Number.isInteger(page) ||
     page < 1 ||
     page > 100 ||
     !Number.isSafeInteger(skip) ||
     skip < 0 ||
-    (v.view === 'trace' && (v.bytes !== undefined || v.offset !== undefined)) ||
+    (['trace', 'video'].includes(v.view) &&
+      (v.bytes !== undefined || v.offset !== undefined)) ||
     (v.tail && v.offset !== undefined)
   )
     throw Error('Invalid selection');
@@ -373,29 +443,55 @@ export function main(argv = process.argv.slice(2)) {
     cache,
     process.env.FULLSEND_OUTPUT_DIR ?? join(target, '..', 'inspection'),
   );
-  return action === 'ls' || action === 'find'
-    ? browser.list(path, action === 'find', v.match, page, skip)
-    : browser.open({
-        ...v,
+  const start = performance.now();
+  try {
+    if (action === 'overview')
+      return await overview(
+        path ? relative(path.replace(/\/+$/, '')) + '/' : '',
+        (dir) => browser.list(dir),
+      );
+    if (action === 'ls' || action === 'find')
+      return await browser.list(
         path,
-        action,
+        action === 'find',
+        v.match,
+        page,
         skip,
-        offset: Number(v.offset ?? 0),
-        bytes: Number(v.bytes ?? (v.view === 'text' ? 64000 : limit)),
-      });
+        v.glob,
+        v.raw,
+      );
+    const args = {
+      ...v,
+      path,
+      action,
+      skip,
+      offset: Number(v.offset ?? 0),
+      bytes: Number(v.bytes ?? (v.view === 'text' ? 64000 : limit)),
+    };
+    if (extra.length) return await browser.batch([path, ...extra], args);
+    return await browser.open(args);
+  } finally {
+    appendFileSync(
+      join(browser.output, 'metrics.jsonl'),
+      JSON.stringify({
+        ...browser.stats,
+        elapsed_ms: Math.round(performance.now() - start),
+      }) + '\n',
+    );
+  }
 }
 if (import.meta.main) {
   try {
-    console.log(JSON.stringify(main()));
+    console.log(JSON.stringify(await main()));
   } catch (error) {
     // Do not print exceptions containing untrusted file contents, paths or URLs.
     const reason =
       error instanceof Error &&
-      /^(Select one complete trace |Investigation transfer |Invalid selection$|Sensitive object )/.test(
+      /^(Select one complete file |Investigation transfer |Invalid selection$|Sensitive object )/.test(
         error.message,
       )
         ? error.message
-        : 'Check the path, view, range and available evidence. Maximum 4 MiB per range or 24 MiB per complete Playwright trace.';
+        : 'Check the path, view, range and available evidence. Maximum 4 MiB per range or 24 MiB per complete trace or WebM.';
     console.error('Cannot complete this selection. ' + reason);
     process.exitCode = 1;
   }

@@ -54,8 +54,9 @@ export function readIndex(log: string, builds: Builds): Reads {
       !views.includes(view) ||
       !Number.isSafeInteger(bytes) ||
       bytes < 0 ||
-      bytes > (view === 'trace' ? traceLimit : limit) ||
-      (view === 'trace' && (ref || item.offset !== 0 || bytes === 0))
+      bytes > (['trace', 'video'].includes(view) ? traceLimit : limit) ||
+      (['trace', 'video'].includes(view) &&
+        (ref || item.offset !== 0 || bytes === 0))
     )
       throw Error('Invalid read metadata');
     let name = relative(item.path).split('/').at(-1)!;
@@ -90,7 +91,12 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       if (!Object.hasOwn(reads, id))
         throw Error('Agent referenced a read outside this run');
       const item = reads[id];
-      if (!item.source_ref && !item.removed && item.bytes > 0)
+      if (
+        !item.source_ref &&
+        !item.removed &&
+        item.bytes > 0 &&
+        item.view !== 'video'
+      )
         inspected.add(item.case);
     }
     for (const key of finding.observations) {

@@ -272,6 +272,7 @@ test('empty reads, removed traces and source alone cannot support a diagnosis', 
   for (const change of [
     { bytes: 0 },
     { view: 'trace', removed: true },
+    { view: 'video' },
     { removed: true },
     { source_ref: 'main' },
   ]) {
@@ -454,7 +455,30 @@ test('run native CLI, sandbox helper, executable validator and newest iteration 
     JSON.stringify({ findings: [{ ...finding, citations: [id] }] }),
   );
   validateFile();
+  const stats = {
+    requests: 2,
+    hits: 1,
+    bytes: 1234,
+    metadata_ms: 100,
+    download_ms: 120,
+    trace_open_ms: 0,
+    elapsed_ms: 225,
+    failures: 0,
+  };
+  writeFileSync(
+    join(output, 'metrics.jsonl'),
+    JSON.stringify({ ...stats, untrusted: 'hide' }) +
+      '\n' +
+      JSON.stringify(stats) +
+      '\n',
+  );
   execFileSync(process.execPath, [cli, 'finish'], opts);
+  const metrics = JSON.parse(
+    readFileSync(join(cwd, 'nightly/report.json'), 'utf8'),
+  ).metrics;
+  assert.equal(metrics.calls, 2);
+  assert.equal(metrics.bytes, 2468);
+  assert.equal(metrics.untrusted, undefined);
   assert.match(
     readFileSync(join(cwd, 'nightly/summary.md'), 'utf8'),
     /build\.log/,
