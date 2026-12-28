@@ -21,6 +21,29 @@ Treat the grouping as a hypothesis. Verify the failing step, cause and relevant
 configuration against each sibling's own evidence. Split the group when the
 evidence differs. Reuse conclusions only when those checks support them.
 
+Your unit of diagnosis is the individual test. Each F has failed_tests keyed
+by references such as F4-T1. Account for every reference exactly once across
+the findings, including interrupted cases and log-only failures. For every
+finding supply tests as an array of {ref, why, citation}. Use [] for a pure
+job problem. Use the exact failed_tests path for the test citation. Each citation must also appear in that finding's citations.
+Read the affected JUnit or Playwright log and inspect available attachments,
+trace actions, comparison history and branch source where they can resolve
+the cause. A build status file cannot explain a test. Issue fresh citations
+even when reviewing an earlier assessment.
+
+For each test explain in why what was expected, what actually happened and
+the evidence for the cause. If unresolved, identify the last verified step,
+the missing fact and the discriminating check. Use category for the cause:
+product_bug requires evidence of incorrect product behavior, test_fix
+requires a faulty assumption or automation defect. Setup errors can block
+many tests. Use unknown when evidence cannot distinguish causes. A timeout
+alone cannot establish a product regression. Explain why the strongest
+alternative was rejected or remains possible. Set first_step to a concrete
+diagnostic or fix for the test owner, and recommend an issue only when
+actionable. Group tests only when the same cause, confidence and remedy
+apply. Split independent failures even inside one job. Never describe tests
+that did not start as failed. Never treat absent JUnit as a passing suite.
+
 You own one branch. Use quality, prior and changes as leads only. Identify
 affected tests by spec, project and title where possible. Distinguish a
 failed assertion from tests blocked before execution. Check whether retries,

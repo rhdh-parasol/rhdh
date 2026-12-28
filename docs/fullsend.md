@@ -216,6 +216,22 @@ Merged main PRs are only leads for release branches.
 PR descriptions stay outside the agent. Transcript uploads are disabled.
 Intermediate plans and branch results expire after one day. Reports expire after 14 days and scheduled state after 30 days.
 
+### Individual test diagnoses
+
+The report starts with failed and interrupted tests grouped by build.
+Each indexed case must have one explanation and a citation from its own
+report or log. Tests can share a diagnosis when evidence supports the same
+cause, confidence and remedy. An unconfirmed explanation is labeled as
+suspected or unknown. A failed build can contain independent test failures.
+
+For each selected failure the collector also looks for Playwright console
+results in up to four build logs, up to 2 MiB each. The helper can still
+inspect other files. Matching JUnit records take precedence over console
+lines. A later passing retry in the same log supersedes a failed attempt.
+Missing or partial logs and other reporter formats limit coverage.
+The first five assessments per build stay visible. Expand the rest in
+the report or use report.json for the complete indexed inventory.
+
 ### Spec history and maintenance
 
 Use `artifacts.ts history F1` for prior job results or add a spec such as

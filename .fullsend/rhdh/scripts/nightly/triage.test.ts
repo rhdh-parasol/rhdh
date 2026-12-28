@@ -31,6 +31,7 @@ const job = prefix + 'main-e2e-ocp-helm-nightly',
   key = job + '/' + build;
 const row: Run = { key, status: 'FAILURE', start: 100 };
 const finding: Finding = {
+  tests: [],
   headline: 'Runtime timeout',
   first_step: 'Compare phase timings',
   resolution: 'blocked',
@@ -226,6 +227,7 @@ test('plan has no artifact choices and uses latest earlier green build', () => {
   assert.deepEqual(Object.keys(plans.F1).sort(), [
     'branch',
     'end',
+    'failed_tests',
     'key',
     'last_green',
     'start',
@@ -738,4 +740,97 @@ test('spec lookup reuses indexed cases and narrows cold reads to learned XML pat
   );
   assert.equal(urls.length, 1);
   assert.ok(urls[0].endsWith('/results/junit.xml'));
+});
+test('10, 5 and 2 failed tests require 17 unique same-build assessments and all appear in the report', async (t) => {
+  const { finish } = await import('./triage.ts');
+  const { junit } = await import('./quality.ts');
+  const rows: Run[] = [10, 5, 2].map((n, i) => ({
+    ...row,
+    key: key.replace('helm', 'helm-' + i),
+    inventory: {
+      coverage: 'available',
+      signals: [],
+      reports: ['result.xml'],
+      tests: junit(
+        '<testsuite name="sample.spec.ts">' +
+          Array.from(
+            { length: n },
+            (_, k) =>
+              '<testcase name="Case ' + i + '-' + k + '"><failure/></testcase>',
+          ).join('') +
+          '</testsuite>',
+        'result.xml',
+      ).map((t) => ({ ...t, report: 0 })),
+    },
+  }));
+  const builds = plan(rows, {});
+  const reads: Reads = {};
+  const findings = Object.entries(builds).map(([id, b], i) => {
+    const citation = id + '-111111111111';
+    reads[citation] = {
+      case: id,
+      view: 'junit',
+      bytes: 200,
+      name: 'result.xml',
+      path: 'result.xml',
+      source_ref: '',
+    };
+    return {
+      ...finding,
+      category: ['test_fix', 'product_bug', 'unknown'][i],
+      observations: [id],
+      citations: [citation],
+      tests: Object.keys(b.failed_tests!).map((ref) => ({
+        ref,
+        citation,
+        why: 'Explanation for ' + ref,
+      })),
+    };
+  });
+  validate({ findings }, builds, reads);
+  for (const tests of [
+    [],
+    [...findings[0].tests, findings[0].tests[0]],
+    findings[0].tests.slice(1),
+    findings[1].tests,
+  ])
+    assert.throws(() =>
+      validate(
+        { findings: [{ ...findings[0], tests }, ...findings.slice(1)] },
+        builds,
+        reads,
+      ),
+    );
+  assert.throws(() =>
+    validate({ findings }, builds, {
+      ...reads,
+      'F1-111111111111': { ...reads['F1-111111111111'], path: 'unrelated.xml' },
+    }),
+  );
+  const folder = mkdtempSync(join(tmpdir(), 'tests-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(
+    join(folder, 'batch.json'),
+    JSON.stringify({
+      ...testBatch,
+      builds,
+      rows,
+      jobs: rows.map((r) => r.key.split('/')[0]),
+      now: 101,
+    }),
+  );
+  mkdirSync(join(folder, 'investigate-main'));
+  writeFileSync(
+    join(folder, 'investigate-main/result.json'),
+    JSON.stringify({ findings, reads, metrics: {} }),
+  );
+  await finish(folder, undefined, true);
+  for (const name of ['summary.md', 'daily.md']) {
+    const md = readFileSync(join(folder, name), 'utf8');
+    assert.match(md, /17 failed tests/);
+    assert.match(md, /Suspected · Product defect/);
+    assert.match(md, /Show 5 more test assessments/);
+    for (const f of findings)
+      for (const item of f.tests) assert.ok(md.includes(item.why));
+  }
 });

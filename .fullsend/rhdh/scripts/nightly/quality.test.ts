@@ -97,3 +97,21 @@ test('each release gets its own slots and green comparison', () => {
   assert.deepEqual(Object.keys(split(all, release)), ['F7', 'G7']);
   assert.throws(() => split(all, 'release-1.0'));
 });
+test('Playwright failures survive missing XML without double counting or ignoring retries', async () => {
+  const { playwrightFailures } = await import('./inspectors.ts');
+  const { failedCases } = await import('./quality.ts');
+  const line = '✘  10 [chrome] › foo.spec.ts:17:7 › test (5.1m)';
+  const fail = playwrightFailures(line)[0];
+  assert.equal(fail.title, 'test');
+  const row = build('main', 1);
+  row.inventory!.logFailures = [
+    { ...fail, status: 'failed', source: 'Playwright log' },
+  ];
+  assert.equal(failedCases(row).length, 1);
+  row.inventory!.tests = [];
+  assert.equal(failedCases(row)[0].source, 'Playwright log');
+  assert.equal(
+    playwrightFailures(line + '\n' + line.replace('✘', '✓'))[0].status,
+    'retried',
+  );
+});

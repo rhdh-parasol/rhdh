@@ -26,7 +26,13 @@ import { readResult, type Reads, type Finding } from './validate.ts';
 import { lookup, changes } from './related.ts';
 import { compare, backfill, enrich, previous, snapshot } from './quality.ts';
 import { report, daily } from './report.ts';
+import { failedCases, collectTestEvidence } from './quality.ts';
 export { report };
+export function testIndex(id: string, row: Run) {
+  return Object.fromEntries(
+    failedCases(row).map((t, i) => [id + '-T' + (i + 1), t]),
+  );
+}
 
 const day = 86400;
 export type Batch = {
@@ -93,6 +99,7 @@ export function plan(rows: Run[], history: History) {
     const i = index++;
     const id = 'F' + (i + 1);
     builds[id] = metadata(row);
+    builds[id].failed_tests = testIndex(id, row);
     if (history[row.key]?.resume) builds[id].resume = history[row.key].resume;
     const past = previous(row, Object.values(history));
     if (past.length)
@@ -139,7 +146,14 @@ export function prepare(
   dump(join(target, 'evidence.json'), {
     builds,
     ...(priorReads ? { prior_reads: Object.values(priorReads), followup } : {}),
-    ...(draft ? { review_draft: draft.map(({ citations, ...f }) => f) } : {}),
+    ...(draft
+      ? {
+          review_draft: draft.map(({ citations, tests, ...f }) => ({
+            ...f,
+            tests: tests.map(({ ref, why }) => ({ ref, why })),
+          })),
+        }
+      : {}),
   });
   for (const file of ['artifacts.ts', 'inspectors.ts', 'discovery.ts']) {
     cpSync(join(import.meta.dirname, file), join(target, file));
@@ -216,6 +230,8 @@ export function checkpoint(batch: Batch, findings: Finding[]) {
         key,
         start,
         status: 'RETRY',
+        test_assessments: row.test_assessments,
+        inventory: row.inventory,
         resume: findings.length
           ? findings
               .filter((f) =>
@@ -374,12 +390,29 @@ export async function finish(folder: string, output?: string, combine = false) {
       .flatMap((r) => r.phase_failures ?? []);
     if (failures.length) row.runtime_failures = [...new Set(failures)];
   }
+  for (const f of findings)
+    for (const item of f.tests) {
+      const b = builds[item.ref.split('-')[0]];
+      const row = rows.find((r) => r.key === b.key)!;
+      (row.test_assessments ??= []).push({
+        test: b.failed_tests![item.ref],
+        category: f.category,
+        confidence: f.confidence,
+        resolution: f.resolution,
+        why: item.why,
+        next: f.first_step,
+        owner: f.owner,
+        action: f.action,
+        citation: item.citation,
+      });
+    }
   const state = checkpoint(batch, findings);
   if (!batch.offline) dump(join(folder, 'state.json'), state);
   const telemetry = aggregate?.metrics ?? stats;
   const actions = findings.map((f) => ({
     branch: builds[f.observations[0]].branch,
     title: f.title,
+    tests: f.tests,
     action: f.action,
     impact: f.impact,
     owner: f.owner,
@@ -571,11 +604,17 @@ async function main() {
       return finish(folder, undefined, true);
     case 'finish':
       return finish(folder, args.output);
-    case 'summary':
+    case 'summary': {
+      const md = readFileSync(join(folder, 'summary.md'), 'utf8');
+      const cut = md.indexOf('## Which tests need attention?');
       return appendFileSync(
         process.env.GITHUB_STEP_SUMMARY!,
-        readFileSync(join(folder, 'summary.md')),
+        Buffer.byteLength(md) < 1000000
+          ? md
+          : md.slice(0, Math.max(0, cut)) +
+              '\nFull test assessments are in the nightly-triage artifact. The report exceeds the Actions summary size limit.\n',
       );
+    }
     case 'configure':
       return appendFileSync(
         '.fullsend/config.yaml',
@@ -617,6 +656,7 @@ async function main() {
     if (args.quality) await enrich(rows, history);
     builds = plan(rows, history);
     if (args.quality) {
+      await collectTestEvidence(rows, builds);
       comparisons = await backfill(builds, undefined, undefined, {
         ...history,
         ...Object.fromEntries(rows.map((r) => [r.key, r])),
@@ -629,6 +669,7 @@ async function main() {
           for (const t of row.inventory.tests) delete t.signal;
           compare(row, previous(row, Object.values(comparisons)));
           b.quality = snapshot(row);
+          b.failed_tests = testIndex(id, row);
         }
       }
       await changes(builds);

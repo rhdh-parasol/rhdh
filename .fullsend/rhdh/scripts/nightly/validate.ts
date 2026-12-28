@@ -16,6 +16,7 @@ import { sensitive } from './inspectors.ts';
 import type { Builds } from './prow.ts';
 
 export type Finding = {
+  tests: { ref: string; why: string; citation: string }[];
   resolution: 'confirmed' | 'blocked' | 'continue';
   probe: string;
   headline: string;
@@ -126,6 +127,9 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
   const required = new Set(
     Object.keys(builds).filter((key) => key.startsWith('F')),
   );
+  const pendingTests = new Set(
+    Object.values(builds).flatMap((b) => Object.keys(b.failed_tests ?? {})),
+  );
   for (const finding of result.findings) {
     if (
       new Set(finding.observations.map((id) => builds[id]?.branch)).size !== 1
@@ -149,6 +153,35 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       )
         inspected.add(item.case);
     }
+    for (const test of finding.tests) {
+      const id = test.ref.split('-')[0],
+        receipt = reads[test.citation];
+      if (!pendingTests.delete(test.ref) || !finding.observations.includes(id))
+        throw Error('Invalid or duplicate test');
+      if (
+        !finding.citations.includes(test.citation) ||
+        receipt?.case !== id ||
+        !receipt.bytes ||
+        receipt.source_ref ||
+        receipt.removed ||
+        receipt.view === 'video' ||
+        [
+          'started.json',
+          'finished.json',
+          'prowjob.json',
+          'metadata.json',
+        ].includes(receipt.name)
+      )
+        throw Error('Missing test evidence');
+      const source = builds[id].failed_tests![test.ref].path;
+      if (
+        source &&
+        /^[a-zA-Z0-9._/-]+$/.test(source) &&
+        !sensitive.test(source) &&
+        receipt.path !== source
+      )
+        throw Error('Cite the indexed test report or log');
+    }
     for (const key of finding.observations) {
       if (!Object.hasOwn(builds, key)) throw Error('Unknown observation');
       if (finding.category !== 'unknown' && !inspected.has(key))
@@ -156,6 +189,7 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       required.delete(key);
     }
     for (const value of [
+      ...finding.tests.map((t) => t.why),
       finding.headline,
       finding.first_step,
       finding.probe,
@@ -172,6 +206,7 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
         throw Error('Unsafe content in output');
     }
   }
+  if (pendingTests.size) throw Error('Missing test assessment');
   if (required.size) throw Error('Each failure must be accounted for');
   return result.findings;
 }
@@ -194,7 +229,7 @@ if (import.meta.main) {
     readResult('output', builds);
   } catch {
     console.error(
-      'Use blocked or continue for uncertain causes. Check schema, coverage of every F, sensitive text and exact citation IDs from this iteration. Each diagnosis needs artifact contents. Use the helper again if a read is missing.',
+      'Account for every failed_tests key exactly once in tests with a citation from the specified test path in this iteration. Use blocked or continue for uncertain causes. Check schema, coverage of every F, sensitive text and exact citation IDs from this iteration. Each diagnosis needs artifact contents. Use the helper again if a read is missing.',
     );
     process.exitCode = 1;
   }

@@ -9,7 +9,7 @@
     "findings": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 40,
+      "maxItems": 120,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -32,7 +32,8 @@
           "resolution",
           "probe",
           "headline",
-          "first_step"
+          "first_step",
+          "tests"
         ],
         "properties": {
           "observations": {
@@ -162,6 +163,34 @@
             "type": "string",
             "minLength": 5,
             "maxLength": 100
+          },
+          "tests": {
+            "type": "array",
+            "maxItems": 2000,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ref",
+                "why",
+                "citation"
+              ],
+              "properties": {
+                "ref": {
+                  "type": "string",
+                  "pattern": "^F[1-9][0-9]*-T[1-9][0-9]*$"
+                },
+                "why": {
+                  "type": "string",
+                  "minLength": 12,
+                  "maxLength": 300
+                },
+                "citation": {
+                  "type": "string",
+                  "pattern": "^[FG][1-9][0-9]*-[0-9a-f]{12}$"
+                }
+              }
+            }
           }
         }
       }

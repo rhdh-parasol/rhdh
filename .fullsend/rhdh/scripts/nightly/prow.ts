@@ -19,6 +19,18 @@ export type Run = {
   attempts?: number;
   resume?: string[];
   runtime_failures?: string[];
+  failed_tests?: Record<string, import('./quality.ts').FailedCase>;
+  test_assessments?: {
+    test: import('./quality.ts').FailedCase;
+    category: string;
+    confidence: string;
+    resolution: string;
+    why: string;
+    next: string;
+    owner: string;
+    action: string;
+    citation: string;
+  }[];
   inventory?: Inventory;
   revision?: Revision;
   notes?: {

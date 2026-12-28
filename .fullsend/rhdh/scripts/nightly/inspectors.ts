@@ -254,3 +254,34 @@ export function junit(xml: string, path: string) {
   parser.write(xml).close();
   return cases;
 }
+
+export function playwrightFailures(log: string) {
+  const attempts = new Map<
+    string,
+    {
+      project: string;
+      spec: string;
+      title: string;
+      status: 'failed' | 'retried';
+    }
+  >();
+  for (const line of log.split('\n')) {
+    const m =
+      /([✘×✓✔])\s+\d+\s+\[([^\]]+)\]\s+›\s+(.+?):\d+:\d+\s+›\s+(.+)$/.exec(
+        line.replace(ansi, ''),
+      );
+    if (!m) continue;
+    const project = label(m[2]),
+      spec = label(m[3]),
+      title = label(
+        m[4]
+          .replace(/\s+\([\d.]+(?:ms|s|m|h)\)\s*$/, '')
+          .replace(/\s+\(retry #\d+\)$/, ''),
+      );
+    const key = JSON.stringify([project, spec, title]);
+    if ('✘×'.includes(m[1]))
+      attempts.set(key, { project, spec, title, status: 'failed' });
+    else if (attempts.has(key)) attempts.get(key)!.status = 'retried';
+  }
+  return [...attempts.values()];
+}

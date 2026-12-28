@@ -2,7 +2,7 @@ import { prefix, prow, type Run, type History } from './prow.ts';
 import type { Finding, Reads } from './validate.ts';
 import type { Lookup } from './related.ts';
 import type { Batch, metrics } from './triage.ts';
-import { previous } from './quality.ts';
+import { previous, failedCases } from './quality.ts';
 
 function safe(text: string) {
   return text
@@ -44,6 +44,142 @@ function total(rows: Run[]) {
         : '—',
   };
 }
+const diagnoses: Record<string, string> = {
+  product_bug: 'Product defect',
+  test_fix: 'Test automation',
+  environment: 'Environment',
+  deployment: 'Deployment',
+  upstream_test_utils: 'Shared test utilities',
+  infra_flake: 'Intermittent infrastructure',
+  timeout: 'Timeout',
+  unknown: 'Cause unknown',
+};
+function testReport(rows: Run[]) {
+  const groups = rows
+    .map((row) => ({ row, cases: failedCases(row) }))
+    .filter((g) => g.cases.length);
+  const assessments = rows.flatMap((r) => r.test_assessments ?? []);
+  const failed = groups
+    .flatMap((g) => g.cases)
+    .filter((t) => t.status === 'failed');
+  const interrupted = groups.flatMap((g) => g.cases).length - failed.length;
+  const confirmed = assessments.filter(
+    (a) => a.category === 'product_bug' && a.resolution === 'confirmed',
+  ).length;
+  const unclassified =
+    assessments.filter(
+      (a) => a.category === 'unknown' || a.resolution !== 'confirmed',
+    ).length +
+    failed.length +
+    interrupted -
+    assessments.length;
+  const lines = ['## Which tests need attention?', ''];
+  if (!groups.length)
+    return [
+      ...lines,
+      'No individual failed tests identified in the available results. Jobs may have stopped before testing or before publishing results.',
+      '',
+    ];
+  lines.push(
+    '**' +
+      failed.length +
+      (failed.length === 1 ? ' failed test · ' : ' failed tests · ') +
+      interrupted +
+      ' interrupted · ' +
+      groups.length +
+      (groups.length === 1 ? ' affected build**' : ' affected builds**'),
+    '',
+    confirmed +
+      ' with confirmed product defects · ' +
+      unclassified +
+      ' with unresolved causes · ' +
+      failed.filter((t) => t.source === 'Playwright log').length +
+      ' found only in Playwright logs.',
+    '',
+  );
+  for (const { row, cases } of groups) {
+    const evidence = row.test_assessments ?? [];
+    const heading =
+      branch(row.key) +
+      ' · ' +
+      label(row.key) +
+      ' · ' +
+      cases.filter((t) => t.status === 'failed').length +
+      ' failed, ' +
+      cases.filter((t) => t.status === 'interrupted').length +
+      ' interrupted';
+    lines.push('### ' + heading, '', link(row.key), '');
+    const table = [
+      '| Test | Assessment | What happened and why | Next step |',
+      '|---|---|---|---|',
+    ];
+    for (const test of cases) {
+      const a = evidence.find(
+        (x) =>
+          x.test.id === test.id &&
+          x.test.project === test.project &&
+          x.test.spec === test.spec &&
+          x.test.title === test.title,
+      );
+      const verdict = a
+        ? (a.resolution === 'confirmed'
+            ? 'Confirmed · '
+            : a.category === 'unknown'
+              ? ''
+              : 'Suspected · ') +
+          (diagnoses[a.category] ?? 'Unknown') +
+          ' (' +
+          a.confidence +
+          ' confidence)'
+        : 'Awaiting analysis';
+      const location =
+        test.path && /^[a-zA-Z0-9._/-]+$/.test(test.path)
+          ? '[' +
+            test.source +
+            '](https://storage.googleapis.com/test-platform-results-public/logs/' +
+            row.key +
+            '/' +
+            test.path +
+            ')'
+          : test.source;
+      table.push(
+        '| **' +
+          safe(test.title) +
+          '** · ' +
+          safe(test.project) +
+          ' · ' +
+          safe(test.spec) +
+          ' · ' +
+          test.status +
+          ' · ' +
+          location +
+          (test.signal ? ' · ' + safe(test.signal) : '') +
+          ' | ' +
+          verdict +
+          ' | ' +
+          (a ? safe(a.why) : 'No validated test diagnosis yet.') +
+          ' | ' +
+          (a
+            ? safe(a.owner) +
+              ' · ' +
+              a.action.replaceAll('_', ' ').toLowerCase() +
+              ' · ' +
+              safe(a.next)
+            : 'Investigate') +
+          ' |',
+      );
+    }
+    lines.push(...table.slice(0, 7), '');
+    if (cases.length > 5)
+      lines.push(
+        ...details('Show ' + (cases.length - 5) + ' more test assessments', [
+          ...table.slice(0, 2),
+          ...table.slice(7),
+        ]),
+      );
+  }
+  return lines;
+}
 function overview(batch: Batch, rows: Run[], findings: Finding[]) {
   const tests = rows.flatMap((r) => r.inventory?.tests ?? []);
   const count = (s: string) => tests.filter((t) => t.status === s).length;
@@ -54,6 +190,7 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
     (r) => r.inventory?.coverage === 'partial' && r.inventory.tests.length,
   ).length;
   const lines: string[] = [];
+  lines.push(...testReport(rows));
   if (findings.length) {
     const stages = new Map<string, Set<string>>();
     for (const f of findings) {
@@ -67,14 +204,14 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
       stages.set(stage, ids);
     }
     lines.push(
-      '**Where builds failed** — ' +
+      '**Job and test findings (may overlap)** — ' +
         [...stages].map(([k, v]) => k + ' (' + v.size + ')').join(' · ') +
         '.',
       '',
     );
   }
   for (const row of rows)
-    if (row.runtime_failures?.length)
+    if (row.runtime_failures?.length && !row.inventory?.logFailures?.length)
       lines.push(
         '**Runtime phase failure** — ' +
           branch(row.key) +
@@ -87,7 +224,7 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
       );
   if (readable) {
     lines.push(
-      '**JUnit test results** — ' +
+      '**JUnit files only** — ' +
         count('passed') +
         ' passed · ' +
         count('failed') +
@@ -173,7 +310,7 @@ function header(
     '',
     '## Branch health',
     '',
-    '| Branch | Jobs | Passed | Failed | Pass rate | Impact |',
+    '| Branch | Configured jobs | Passed | Failed | Pass rate | Impact |',
     '|---|---:|---:|---:|---:|---|',
   ];
   for (const b of [...new Set(jobs.map(branch))].sort()) {
@@ -212,7 +349,8 @@ function attention(rows: Run[]) {
   );
   const interesting = tests.filter(
     ({ test: t }) =>
-      t.signal || ['failed', 'interrupted', 'retried'].includes(t.status),
+      !['failed', 'interrupted'].includes(t.status) &&
+      (t.signal || t.status === 'retried'),
   );
   const count = (s: string) =>
     tests.filter(({ test }) => test.status === s).length;
@@ -389,7 +527,7 @@ export function report(
     );
   if (alerts.length) {
     lines.push(
-      '## Individual tests',
+      '## Other test changes',
       '',
       '| Branch | Spec and test | Observation | Build |',
       '|---|---|---|---|',
@@ -661,6 +799,15 @@ function maintenance(
 ) {
   const { builds } = batch;
   const notes = new Set<string>();
+  const limited = batch.rows.filter(
+    (r) => r.inventory?.logScan && r.inventory.logScan !== 'scanned',
+  ).length;
+  if (limited)
+    notes.add(
+      'Playwright log discovery was limited for ' +
+        limited +
+        ' builds. Additional tests may be missing.',
+    );
   if (stats?.failures)
     notes.add(
       stats.failures +

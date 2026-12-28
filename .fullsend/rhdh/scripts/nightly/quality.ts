@@ -1,4 +1,4 @@
-import { junit, label } from './inspectors.ts';
+import { junit, label, playwrightFailures } from './inspectors.ts';
 export { junit };
 import {
   bucket,
@@ -25,7 +25,19 @@ export type Case = {
   signal?: string;
   report?: number;
 };
+export type FailedCase = {
+  id?: string;
+  project: string;
+  spec: string;
+  title: string;
+  status: 'failed' | 'interrupted';
+  source: 'JUnit' | 'Playwright log';
+  path?: string;
+  signal?: string;
+};
 export type Inventory = {
+  logFailures?: FailedCase[];
+  logScan?: 'partial' | 'scanned' | 'unavailable';
   reports: string[];
   tests: Case[];
   coverage: 'available' | 'partial' | 'unavailable';
@@ -330,11 +342,118 @@ export async function backfill(
     Object.entries(index).filter(([k]) => jobs.has(k.split('/')[0])),
   );
 }
+
+export function failedCases(row: Run): FailedCase[] {
+  const inv = row.inventory;
+  if (!inv) return [];
+  const cases: FailedCase[] = [];
+  for (const t of inv.tests)
+    if (t.status === 'failed' || t.status === 'interrupted')
+      cases.push({
+        project: t.project,
+        spec: t.spec,
+        title: t.title,
+        status: t.status,
+        signal: t.signal,
+        id: t.id,
+        source: 'JUnit',
+        path: t.report === undefined ? undefined : inv.reports[t.report],
+      });
+  for (const t of inv.logFailures ?? []) {
+    const same = (u: { project: string; spec: string; title: string }) =>
+      t.project === u.project &&
+      t.title === u.title &&
+      (t.spec === u.spec ||
+        t.spec.endsWith('/' + u.spec) ||
+        u.spec.endsWith('/' + t.spec));
+    if (!inv.tests.some(same) && !cases.some(same)) cases.push(t);
+  }
+  return cases;
+}
+export async function collectLogFailures(row: Run, get = fetchBytes) {
+  const inv = row.inventory;
+  if (!inv) return;
+  const root = 'logs/' + row.key + '/';
+  inv.logFailures = [];
+  try {
+    const list = await listing(
+      root,
+      '',
+      true,
+      '',
+      1,
+      0,
+      (q) => get(storage + '/storage/v1/b/' + bucket + '/o?' + q, max),
+      '**/build-log.txt',
+      true,
+    );
+    const logs = list.objects.filter(
+      (o) => !privatePath.test(o.path) && o.bytes && o.bytes > 100,
+    );
+    const rank = (p: string) =>
+      p === 'build-log.txt'
+        ? 1
+        : /\/redhat-developer-rhdh-.*nightly\//.test(p)
+          ? 0
+          : 2;
+    logs.sort(
+      (a, b) => rank(a.path) - rank(b.path) || (b.bytes ?? 0) - (a.bytes ?? 0),
+    );
+    const selected = logs.slice(0, 4);
+    let partial =
+      !!list.next_skip || list.more_pages || logs.length > selected.length;
+    let scanned = 0;
+    for (const { path } of selected) {
+      try {
+        const data = await get(
+          storage +
+            '/' +
+            bucket +
+            '/' +
+            root +
+            relative(path).split('/').map(encodeURIComponent).join('/'),
+          max,
+        );
+        scanned++;
+        for (const t of playwrightFailures(data.toString()))
+          if (inv.logFailures.length >= 500) partial = true;
+          else if (t.status === 'failed')
+            inv.logFailures.push({
+              ...t,
+              status: 'failed',
+              source: 'Playwright log',
+              path: label(path),
+            });
+      } catch {
+        partial = true;
+      }
+    }
+    inv.logScan = !scanned ? 'unavailable' : partial ? 'partial' : 'scanned';
+  } catch {
+    inv.logScan = 'unavailable';
+  }
+}
+export async function collectTestEvidence(rows: Run[], builds: Builds) {
+  const selected = new Set(
+    Object.entries(builds)
+      .filter(([id]) => id.startsWith('F'))
+      .map(([, r]) => r.key),
+  );
+  await pooled(
+    rows.filter((r) => selected.has(r.key)),
+    4,
+    async (r) => {
+      await collectLogFailures(r);
+      return [];
+    },
+  );
+}
 export function snapshot(row: Run) {
   const i = row.inventory;
   if (!i) return;
   return {
     coverage: i.coverage,
+    logScan: i.logScan,
     reports: i.reports,
     count: i.tests.length,
     signals: i.signals,
