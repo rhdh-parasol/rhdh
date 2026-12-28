@@ -30,7 +30,9 @@
           "priority",
           "action",
           "resolution",
-          "probe"
+          "probe",
+          "headline",
+          "first_step"
         ],
         "properties": {
           "observations": {
@@ -150,8 +152,28 @@
             "type": "string",
             "minLength": 8,
             "maxLength": 360
+          },
+          "headline": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 65
+          },
+          "first_step": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 100
           }
         }
+      }
+    },
+    "agent_notes": {
+      "type": "array",
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 8,
+        "maxLength": 160
       }
     }
   }

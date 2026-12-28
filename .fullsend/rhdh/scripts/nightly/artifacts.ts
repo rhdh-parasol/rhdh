@@ -16,7 +16,14 @@ import { join } from 'node:path';
 import { listing, overview, removed } from './discovery.ts';
 export { removed };
 import { parseArgs, promisify } from 'node:util';
-import { ansi, clean, junitSummary, progress, timeline } from './inspectors.ts';
+import {
+  ansi,
+  clean,
+  junit,
+  junitSummary,
+  progress,
+  timeline,
+} from './inspectors.ts';
 
 const store = 'https://storage.googleapis.com',
   bucket = 'test-platform-results-public';
@@ -421,6 +428,118 @@ export class Browser {
   }
 }
 
+// The local index covers scheduled observations and the nearest passing
+// comparison. Fetch only small XML candidates for uncached historical builds.
+export async function historyPage(
+  browser: Browser,
+  rows: import('./prow.ts').Run[],
+  spec: string,
+  match: string,
+  skip: number,
+) {
+  const matches = (t: import('./quality.ts').Case) =>
+    (t.spec === spec || t.spec.endsWith('/' + spec)) &&
+    t.title.toLowerCase().includes(match.toLowerCase());
+  const hints = new Set<string>();
+  for (const { inventory } of rows)
+    if (inventory)
+      for (const t of inventory.tests)
+        if (matches(t) && t.report !== undefined) {
+          const path = inventory.reports[t.report];
+          if (path?.endsWith('.xml') && !privatePath.test(path))
+            hints.add(path);
+        }
+  const size = spec ? 4 : 30;
+  const page = rows.slice(skip, skip + size);
+  const entries = await Promise.all(
+    page.map(async (row) => {
+      const item = { key: row.key, status: row.status, start: row.start };
+      if (!spec) return item;
+      const tests = row.inventory?.tests.slice() ?? [];
+      let coverage: string | undefined = row.inventory?.coverage;
+      if (!coverage) {
+        const root = 'logs/' + row.key + '/';
+        try {
+          for (const path of [...hints].slice(0, 4)) {
+            try {
+              const bytes = await browser.request(
+                store + '/' + bucket + '/' + encode(root + relative(path)),
+                2097152,
+              );
+              tests.push(...junit(bytes.toString(), path));
+            } catch {
+              /* Fall back to a fresh listing if the report moved. */
+            }
+          }
+          if (tests.some(matches)) coverage = 'targeted';
+          else {
+            tests.length = 0;
+            const files = await listing(
+              root,
+              '',
+              true,
+              '',
+              1,
+              0,
+              (q) =>
+                browser.request(
+                  store + '/storage/v1/b/' + bucket + '/o?' + q,
+                  2000000,
+                ),
+              '**/*.xml',
+              true,
+            );
+            const xml = files.objects
+              .filter((o) => !privatePath.test(o.path))
+              .sort(
+                (a, b) =>
+                  Number(/junit-results/i.test(b.path)) -
+                  Number(/junit-results/i.test(a.path)),
+              );
+            let partial =
+              files.more_pages || !!files.next_skip || xml.length > 12;
+            for (const f of xml.slice(0, 12)) {
+              if (!f.bytes || f.bytes > 2097152) {
+                partial = true;
+                continue;
+              }
+              try {
+                const bytes = await browser.request(
+                  store + '/' + bucket + '/' + encode(root + relative(f.path)),
+                  2097152,
+                );
+                tests.push(...junit(bytes.toString(), f.path));
+              } catch {
+                partial = true;
+              }
+            }
+            coverage = partial
+              ? 'partial'
+              : tests.length
+                ? 'available'
+                : 'unavailable';
+          }
+        } catch {
+          coverage = 'unavailable';
+        }
+      }
+      const selected = [
+        ...new Map(tests.filter(matches).map((t) => [t.id, t])).values(),
+      ];
+      return {
+        ...item,
+        coverage,
+        matched: selected.length,
+        tests: selected.slice(0, 20),
+      };
+    }),
+  );
+  return {
+    days: 15,
+    entries,
+    ...(rows.length > skip + size ? { next_skip: skip + size } : {}),
+  };
+}
 export async function main(argv = process.argv.slice(2)) {
   const {
     positionals: [action, id, path = '', ...extra],
@@ -448,7 +567,7 @@ export async function main(argv = process.argv.slice(2)) {
   const page = Number(v.page),
     skip = Number(v.skip);
   if (
-    !['ls', 'overview', 'find', 'source', 'read'].includes(action) ||
+    !['history', 'ls', 'overview', 'find', 'source', 'read'].includes(action) ||
     (extra.length && action !== 'read') ||
     (v.glob && action !== 'find') ||
     (v.raw && !v.glob) ||
@@ -478,6 +597,14 @@ export async function main(argv = process.argv.slice(2)) {
     Math.min(96, 48 + 8 * Math.max(0, failures - 1)) * 1024 * 1024;
   const start = performance.now();
   try {
+    if (action === 'history') {
+      if (!id.startsWith('F') || (v.match && !path))
+        throw Error('Invalid selection');
+      const rows =
+        JSON.parse(readFileSync(join(target, 'history.json'), 'utf8'))[id] ??
+        [];
+      return await historyPage(browser, rows, path, v.match, skip);
+    }
     if (action === 'overview')
       return await overview(
         path ? relative(path.replace(/\/+$/, '')) + '/' : '',

@@ -1,6 +1,5 @@
-import { SaxesParser } from 'saxes';
-import { createHash } from 'node:crypto';
-import { clean, sensitive } from './inspectors.ts';
+import { junit, label } from './inspectors.ts';
+export { junit };
 import {
   bucket,
   storage,
@@ -24,6 +23,7 @@ export type Case = {
   status: Outcome;
   ms?: number;
   signal?: string;
+  report?: number;
 };
 export type Inventory = {
   reports: string[];
@@ -74,81 +74,6 @@ export function revision(branch: string, docs: Meta[]): Revision {
   return values.size
     ? { provenance: 'prow', sha: [...values][0] }
     : { provenance: 'branch fallback' };
-}
-function label(value: string) {
-  const s = clean(value);
-  return !s || sensitive.test(s) || s.includes('[URL]') || s === '[redacted]'
-    ? '[withheld]'
-    : s;
-}
-export function junit(xml: string, path: string) {
-  const parser = new SaxesParser();
-  const cases: Case[] = [];
-  const suites: { name: string; project: string }[] = [];
-  const dir = path.split('/').at(-2) ?? '';
-  let test: Case | undefined;
-  parser.on('doctype', () => {
-    throw Error('Unexpected document type');
-  });
-  parser.on('opentag', ({ name, attributes: a }) => {
-    if (name === 'testsuite')
-      suites.push({ name: a.name ?? '', project: a.hostname ?? '' });
-    if (name === 'testcase') {
-      const suite = suites.at(-1);
-      const spec = a.file || a.classname || suite?.name || '';
-      // Prow also emits JUnit for infrastructure steps. Count Playwright specs only.
-      if (!/\.(spec|test)\.[jt]sx?(?:$|\s)/.test(spec)) return;
-      const project = suite?.project || dir;
-      const title = a.name ?? '';
-      const id = createHash('sha256')
-        .update(
-          JSON.stringify([
-            dir,
-            project,
-            suites.map((s) => s.name),
-            spec,
-            title,
-          ]),
-        )
-        .digest('hex')
-        .slice(0, 20);
-      const seconds = Number(a.time);
-      test = {
-        id,
-        project: label(project),
-        spec: label(spec),
-        title: label(title),
-        status: 'passed',
-        ...(Number.isFinite(seconds) && seconds >= 0 && seconds < 86400
-          ? { ms: Math.round(seconds * 1000) }
-          : {}),
-      };
-    }
-    if (!test) return;
-    if (name === 'failure' || name === 'error')
-      test.status = /interrupted/i.test(a.type + ' ' + a.message)
-        ? 'interrupted'
-        : 'failed';
-    else if (name === 'skipped') test.status = 'skipped';
-    else if (
-      test.status === 'passed' &&
-      (name === 'flakyFailure' ||
-        name === 'flakyError' ||
-        (name === 'property' &&
-          /^retr(?:y|ies)$/i.test(a.name) &&
-          Number(a.value) > 0))
-    )
-      test.status = 'retried';
-  });
-  parser.on('closetag', ({ name }) => {
-    if (name === 'testsuite') suites.pop();
-    if (name === 'testcase' && test) {
-      cases.push(test);
-      test = undefined;
-    }
-  });
-  parser.write(xml).close();
-  return cases;
 }
 const max = 2 * 1024 * 1024;
 async function fetchBytes(url: string, cap: number) {
@@ -224,6 +149,7 @@ export async function survey(row: Run, get = fetchBytes) {
             break;
           }
           ids.add(test.id);
+          test.report = inventory.reports.length - 1;
           inventory.tests.push(test);
         }
       } catch {
@@ -245,6 +171,7 @@ export function previous(row: Run, rows: Run[]) {
       (r) =>
         r.key.split('/')[0] === row.key.split('/')[0] &&
         r.start! < row.start! &&
+        r.start! >= row.start! - 15 * 86400 &&
         ['FAILURE', 'ERROR', 'SUCCESS'].includes(r.status),
     )
     .sort((a, b) => b.start! - a.start!);
@@ -256,7 +183,7 @@ export function compare(row: Run, prior: Run[]) {
   const baseline = good?.inventory;
   const known = new Map(baseline?.tests.map((t) => [t.id, t]));
   const observations = new Map<string, Outcome[]>();
-  for (const past of prior.slice(0, 10))
+  for (const past of prior)
     for (const t of past.inventory?.tests ?? []) {
       const list = observations.get(t.id) ?? [];
       list.push(t.status);
@@ -337,47 +264,71 @@ export async function backfill(
   builds: Builds,
   search = discover,
   inspect = survey,
+  known: History = {},
 ) {
-  const missing = Object.entries(builds).filter(
-    ([id, b]) => id.startsWith('F') && !b.last_green,
-  );
-  await pooled(missing, 4, async ([id, b]) => {
-    const [job, before] = b.key.split('/');
-    b.baseline_search = 'No pass found within 14 earlier builds or 14 days';
+  const index: History = { ...known };
+  const targets = Object.entries(builds).filter(([id]) => id.startsWith('F'));
+  const jobs = Map.groupBy(targets, ([, b]) => b.key.split('/')[0]);
+  await pooled([...jobs], 4, async ([job, group]) => {
+    const latest = group.reduce((a, b) =>
+      a[1].start! > b[1].start! ? a : b,
+    )[1];
+    const since = Math.min(...group.map(([, r]) => r.start!)) - 15 * 86400;
+    let incomplete = false;
     try {
       for await (const past of search(
         job,
         undefined,
-        b.start! - 14 * 86400,
-        new Set(),
+        since,
+        new Set(
+          Object.keys(known).filter((k) =>
+            ['SUCCESS', 'ERROR', 'FAILURE'].includes(known[k].status),
+          ),
+        ),
         undefined,
-        before,
+        latest.key.split('/')[1],
       )) {
         if (
-          past.status !== 'SUCCESS' ||
-          !(past.start! < b.start!) ||
-          !past.key.startsWith(job + '/')
+          past.key.startsWith(job + '/') &&
+          past.start! < latest.start! &&
+          past.start! >= since
         )
-          continue;
-        await inspect(past);
-        b.last_green = 'G' + id.slice(1);
-        builds[b.last_green] = {
-          key: past.key,
-          branch: b.branch,
-          start: past.start,
-          end: past.end,
-          status: past.status,
-          revision: past.revision,
-          quality: snapshot(past),
-        };
-        delete b.baseline_search;
-        break;
+          index[past.key] = past;
       }
     } catch {
-      b.baseline_search = 'Earlier build lookup incomplete';
+      incomplete = true;
+    }
+    for (const [id, b] of group) {
+      const past = previous(b, Object.values(index));
+      const good = past.find((r) => r.status === 'SUCCESS');
+      if (incomplete) b.baseline_search = 'Earlier build lookup incomplete';
+      if (!good) {
+        if (!b.last_green && !incomplete)
+          b.baseline_search = 'No passing build found in 15 days';
+        continue;
+      }
+      if (!good.inventory)
+        try {
+          await inspect(good);
+        } catch {
+          b.baseline_search = 'Earlier test inventory unavailable';
+        }
+      b.last_green = 'G' + id.slice(1);
+      builds[b.last_green] = {
+        key: good.key,
+        branch: b.branch,
+        start: good.start,
+        end: good.end,
+        status: good.status,
+        revision: good.revision,
+        quality: snapshot(good),
+      };
     }
     return [];
   });
+  return Object.fromEntries(
+    Object.entries(index).filter(([k]) => jobs.has(k.split('/')[0])),
+  );
 }
 export function snapshot(row: Run) {
   const i = row.inventory;

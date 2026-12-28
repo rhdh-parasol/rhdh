@@ -204,7 +204,7 @@ export async function* discover(
   const ids = build ? [build] : await list(job, read);
   if (!ids.length) yield { key: job, status: 'NO_BUILDS' };
   for (const id of before
-    ? ids.filter((id) => BigInt(id) < BigInt(before)).slice(0, 14)
+    ? ids.filter((id) => BigInt(id) < BigInt(before))
     : ids) {
     const key = job + '/' + id;
     if (done.has(key)) continue;

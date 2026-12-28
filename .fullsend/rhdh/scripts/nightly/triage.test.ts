@@ -31,6 +31,8 @@ const job = prefix + 'main-e2e-ocp-helm-nightly',
   key = job + '/' + build;
 const row: Run = { key, status: 'FAILURE', start: 100 };
 const finding: Finding = {
+  headline: 'Runtime timeout',
+  first_step: 'Compare phase timings',
   resolution: 'blocked',
   probe: 'No other measurements available',
   title: 'Runtime validation timed out',
@@ -658,4 +660,82 @@ test('follow-up stage isolates open findings and carries earlier reads', (t) => 
   assert.equal(target.prior_reads.length, 1);
   assert.equal(target.followup, true);
   assert.equal(target.review_draft.length, 1);
+});
+test('summary groups matching actions and ends with safe, deduplicated agent notes', () => {
+  const batch = {
+    ...testBatch,
+    builds: plan([row, { ...row, key: key.replace('helm', 'operator') }], {}),
+  };
+  const note = 'History lookup failed. Check metadata access.';
+  const output = report(
+    batch,
+    [finding, { ...finding, observations: ['F2'] }],
+    reads,
+    null,
+    undefined,
+    [note, note],
+  );
+  assert.equal(output.split(note).length, 2);
+  assert.ok(output.trim().endsWith(note));
+  assert.equal(output.split('Compare phase timings').length, 2);
+  assert.ok(
+    output.indexOf('Branch health') < output.indexOf('Investigation details'),
+  );
+  assert.throws(() =>
+    validate(
+      { findings: [finding], agent_notes: ['https://example.com'] },
+      builds,
+      reads,
+    ),
+  );
+});
+test('15-day history includes boundary and excludes older runs', async () => {
+  const { previous } = await import('./quality.ts');
+  const current = { ...row, start: 16 * 86400 };
+  assert.deepEqual(
+    previous(current, [
+      { ...row, start: 86400 },
+      { ...row, start: 86399 },
+    ]).map((r) => r.start),
+    [86400],
+  );
+});
+test('spec lookup reuses indexed cases and narrows cold reads to learned XML paths', async (t) => {
+  const { historyPage, Browser } = await import('./artifacts.ts');
+  const { junit } = await import('./quality.ts');
+  const folder = mkdtempSync(join(tmpdir(), 'history-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const xml =
+    '<testsuite name="a.spec.ts"><testcase name="catalog"/><testcase name="other"/></testsuite>';
+  const reports = ['results/junit.xml'];
+  const cached: Run = {
+    ...row,
+    inventory: {
+      coverage: 'available',
+      tests: junit(xml, reports[0]).map((c) => ({ ...c, report: 0 })),
+      signals: [],
+      reports,
+    },
+  };
+  const urls: string[] = [];
+  const browser = new Browser(
+    'F1',
+    builds.F1,
+    join(folder, 'cache'),
+    folder,
+    async (url) => {
+      urls.push(url);
+      return { data: Buffer.from(xml), partial: false };
+    },
+  );
+  const rows = [cached, { ...row, key: job + '/2133412557669535744' }];
+  await historyPage(browser, rows, '', '', 0);
+  assert.equal(urls.length, 0);
+  const res = await historyPage(browser, rows, 'a.spec.ts', 'catalog', 0);
+  assert.deepEqual(
+    res.entries.map((r) => ('matched' in r ? r.matched : 0)),
+    [1, 1],
+  );
+  assert.equal(urls.length, 1);
+  assert.ok(urls[0].endsWith('/results/junit.xml'));
 });

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import type { Case } from './quality.ts';
 import { SaxesParser } from 'saxes';
 
 export const sensitive =
@@ -155,4 +157,80 @@ export function progress(body: string) {
       .sort((a, b) => (a.timestamp ?? '').localeCompare(b.timestamp ?? ''))
       .slice(-6),
   };
+}
+
+export function label(value: string) {
+  const s = clean(value);
+  return !s || sensitive.test(s) || s.includes('[URL]') || s === '[redacted]'
+    ? '[withheld]'
+    : s;
+}
+export function junit(xml: string, path: string) {
+  const parser = new SaxesParser();
+  const cases: Case[] = [];
+  const suites: { name: string; project: string }[] = [];
+  const dir = path.split('/').at(-2) ?? '';
+  let test: Case | undefined;
+  parser.on('doctype', () => {
+    throw Error('Unexpected document type');
+  });
+  parser.on('opentag', ({ name, attributes: a }) => {
+    if (name === 'testsuite')
+      suites.push({ name: a.name ?? '', project: a.hostname ?? '' });
+    if (name === 'testcase') {
+      const suite = suites.at(-1);
+      const spec = a.file || a.classname || suite?.name || '';
+      // Prow also emits JUnit for infrastructure steps. Count Playwright specs only.
+      if (!/\.(spec|test)\.[jt]sx?(?:$|\s)/.test(spec)) return;
+      const project = suite?.project || dir;
+      const title = a.name ?? '';
+      const id = createHash('sha256')
+        .update(
+          JSON.stringify([
+            dir,
+            project,
+            suites.map((s) => s.name),
+            spec,
+            title,
+          ]),
+        )
+        .digest('hex')
+        .slice(0, 20);
+      const seconds = Number(a.time);
+      test = {
+        id,
+        project: label(project),
+        spec: label(spec),
+        title: label(title),
+        status: 'passed',
+        ...(Number.isFinite(seconds) && seconds >= 0 && seconds < 86400
+          ? { ms: Math.round(seconds * 1000) }
+          : {}),
+      };
+    }
+    if (!test) return;
+    if (name === 'failure' || name === 'error')
+      test.status = /interrupted/i.test(a.type + ' ' + a.message)
+        ? 'interrupted'
+        : 'failed';
+    else if (name === 'skipped') test.status = 'skipped';
+    else if (
+      test.status === 'passed' &&
+      (name === 'flakyFailure' ||
+        name === 'flakyError' ||
+        (name === 'property' &&
+          /^retr(?:y|ies)$/i.test(a.name) &&
+          Number(a.value) > 0))
+    )
+      test.status = 'retried';
+  });
+  parser.on('closetag', ({ name }) => {
+    if (name === 'testsuite') suites.pop();
+    if (name === 'testcase' && test) {
+      cases.push(test);
+      test = undefined;
+    }
+  });
+  parser.write(xml).close();
+  return cases;
 }

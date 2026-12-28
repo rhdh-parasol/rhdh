@@ -144,8 +144,9 @@ even when an earlier failure looks similar.
 
 ### Diagnosis and follow-up
 
-For a failure without a comparison, look up to 14 builds and 14 days back
-for a passing run of the exact job. Comparisons stay outside batch counts
+For each selected job, look back 15 days before each failure. Reuse known
+builds and load metadata for earlier runs of that job. Select the latest
+prior pass for comparison. The new failure queue still covers 72 hours. Comparisons stay outside batch counts
 and scheduled checkpoints. Reviewers see the earlier read inventory and
 must cite their own observations. A finding records a confirmed cause,
 a concrete blocker or a question needing more investigation. A blocked
@@ -162,12 +163,12 @@ from successful and failed builds with six concurrent workers. It considers
 up to 12 files per build, 2 MiB per file and 16 MiB total. It counts
 recognizable spec cases and explicit retries. Missing, partial or ambiguous
 reports limit comparisons. The agent can still inspect other paths.
-Signals use up to ten earlier observations of the exact job and its last
+Signals use 15 days of available observations of the exact job and its last
 observed green build. PR and manual runs have no scheduled history.
 
 Read summary.md for priorities, impact, recommended team, evidence and
 branch-specific next steps. daily.md covers the last 24 hours with observed
-seven-day totals. report.json includes test records and structured actions
+15-day totals. report.json includes test records and structured actions
 with jira_checked set to false. A human must check for existing issues and
 verify any proposed fix or backport. No Jira integration is enabled.
 
@@ -214,6 +215,19 @@ deployment and spec references in open and recently merged core PRs.
 Merged main PRs are only leads for release branches.
 PR descriptions stay outside the agent. Transcript uploads are disabled.
 Intermediate plans and branch results expire after one day. Reports expire after 14 days and scheduled state after 30 days.
+
+### Spec history and maintenance
+
+Use `artifacts.ts history F1` for prior job results or add a spec such as
+`smoke-test.spec.ts --match "catalog"` to look up matching test titles.
+The helper serves four historical builds per spec page. It reuses indexed
+results first, tries known XML locations next and falls back to bounded
+XML discovery if layouts change. Targeted matches may omit other projects.
+Follow next_skip with --skip. A missing report cannot establish a pass.
+
+The summary closes with agent improvement notes from validated passes
+and detected operational problems. Additional observations remain in
+report.json. Keep helper and evidence access issues separate from defects.
 
 ### Helper performance
 

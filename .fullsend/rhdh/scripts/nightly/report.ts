@@ -44,7 +44,74 @@ function total(rows: Run[]) {
         : '—',
   };
 }
-function header(batch: Batch, rows: Run[], scope: string) {
+function overview(batch: Batch, rows: Run[], findings: Finding[]) {
+  const tests = rows.flatMap((r) => r.inventory?.tests ?? []);
+  const count = (s: string) => tests.filter((t) => t.status === s).length;
+  const readable = rows.filter((r) => r.inventory?.tests.length).length;
+  const completed = total(rows);
+  const missing = completed.failed + completed.passed - readable;
+  const partial = rows.filter(
+    (r) => r.inventory?.coverage === 'partial' && r.inventory.tests.length,
+  ).length;
+  const lines: string[] = [];
+  if (findings.length) {
+    const stages = new Map<string, Set<string>>();
+    for (const f of findings) {
+      const stage = ['setup', 'provisioning', 'deployment'].includes(f.stage)
+        ? 'setup or deployment'
+        : f.stage === 'test' && f.category === 'timeout'
+          ? 'test timeout'
+          : f.stage;
+      const ids = stages.get(stage) ?? new Set();
+      for (const id of f.observations) ids.add(id);
+      stages.set(stage, ids);
+    }
+    lines.push(
+      '**Where builds failed** — ' +
+        [...stages].map(([k, v]) => k + ' (' + v.size + ')').join(' · ') +
+        '.',
+      '',
+    );
+  }
+  if (readable) {
+    lines.push(
+      '**Test results** — ' +
+        count('passed') +
+        ' passed · ' +
+        count('failed') +
+        ' failed · ' +
+        count('retried') +
+        ' passed after retry · ' +
+        count('skipped') +
+        ' skipped · ' +
+        count('interrupted') +
+        ' interrupted.',
+      '',
+    );
+    if (missing || partial || completed.failed)
+      lines.push(
+        '> ' +
+          readable +
+          ' of ' +
+          (completed.failed + completed.passed) +
+          ' completed builds reported test cases. ' +
+          (partial ? partial + ' scans were partial. ' : '') +
+          'Reported results may exclude tests that never finished.',
+        '',
+      );
+  } else if (completed.failed + completed.passed)
+    lines.push(
+      '**Test results unavailable** — No readable test cases in this selection.',
+      '',
+    );
+  return lines;
+}
+function header(
+  batch: Batch,
+  rows: Run[],
+  scope: string,
+  findings: Finding[] = [],
+) {
   const jobs = batch.jobs?.length
     ? batch.jobs
     : [...new Set(rows.map((r) => job(r.key)))];
@@ -84,6 +151,7 @@ function header(batch: Batch, rows: Run[], scope: string) {
       status(rows, 'ABORTED') +
       ' aborted.',
     '',
+    ...overview(batch, rows, findings),
     batch.job_count +
       ' configured jobs · ' +
       covered.size +
@@ -91,8 +159,10 @@ function header(batch: Batch, rows: Run[], scope: string) {
       errors +
       ' discovery gaps. Pass rates use completed passes and failures only.',
     '',
-    '| Branch | Configured jobs | Passed | Failed | Pass rate |',
-    '|---|---:|---:|---:|---:|',
+    '## Branch health',
+    '',
+    '| Branch | Jobs | Passed | Failed | Pass rate | Impact |',
+    '|---|---:|---:|---:|---:|---|',
   ];
   for (const b of [...new Set(jobs.map(branch))].sort()) {
     const r = total(rows.filter((x) => branch(x.key) === b));
@@ -107,6 +177,18 @@ function header(batch: Batch, rows: Run[], scope: string) {
         r.failed +
         ' | ' +
         r.rate +
+        ' | ' +
+        (r.failed
+          ? [
+              ...new Set(
+                findings
+                  .filter((f) => batch.builds[f.observations[0]].branch === b)
+                  .map((f) => safe(f.headline ?? f.title)),
+              ),
+            ].join(' · ') || 'Review required'
+          : r.passed
+            ? 'No failures observed'
+            : 'No completed builds') +
         ' |',
     );
   }
@@ -202,9 +284,10 @@ export function report(
   reads: Reads,
   related: Lookup | null,
   stats?: ReturnType<typeof metrics>,
+  agentNotes: string[] = [],
 ) {
   const { rows, builds } = batch;
-  const lines = header(batch, rows, 'investigation');
+  const lines = header(batch, rows, 'nightly summary', findings);
   const order = ['high', 'medium', 'low'];
   const sorted = [...findings].sort(
     (a, b) => order.indexOf(a.priority) - order.indexOf(b.priority),
@@ -231,29 +314,126 @@ export function report(
     );
   if (sorted.length) {
     lines.push(
-      '## Actions for the team',
+      '## Recommended actions',
       '',
-      'Suggested priorities and ownership. Jira has not been checked or updated.',
+      '| Priority | Branch | Affected job | Suggested owner | Next step |',
+      '|---|---|---|---|---|',
+    );
+    const groups = Map.groupBy(sorted, (f) =>
+      JSON.stringify([
+        owner(f),
+        f.priority,
+        f.owner,
+        f.action,
+        f.headline ?? f.title,
+        f.stage,
+        f.category,
+        f.first_step ?? f.next_check,
+      ]),
+    );
+    for (const group of groups.values()) {
+      const f = group[0];
+      const links = [...new Set(group.flatMap((x) => x.observations))]
+        .map((id) => {
+          const key = builds[id].key;
+          return '[' + label(key) + '](' + prow + key + ')';
+        })
+        .join(', ');
+      lines.push(
+        '| ' +
+          f.priority +
+          ' | ' +
+          owner(f) +
+          ' | ' +
+          links +
+          ' | ' +
+          safe(f.owner) +
+          ' | **' +
+          f.action.replaceAll('_', ' ').toLowerCase() +
+          '** — ' +
+          safe(f.first_step ?? f.next_check) +
+          ' |',
+      );
+    }
+    lines.push(
+      '',
+      sorted.filter((f) => f.action === 'CREATE_ISSUE').length +
+        ' proposed new issues. Jira has not been checked or updated.',
       '',
     );
-    for (const f of sorted)
-      lines.push(
-        '- [ ] **' +
-          owner(f) +
-          ' · ' +
-          f.priority +
-          '** — ' +
-          safe(f.title) +
-          ' · ' +
-          safe(f.owner) +
-          ' · ' +
-          f.action.replaceAll('_', ' ').toLowerCase() +
-          '. ' +
-          safe(f.next_check),
-      );
   }
+  const alerts = rows
+    .flatMap((r) =>
+      (r.inventory?.tests ?? [])
+        .filter(
+          (t) =>
+            t.signal || ['failed', 'interrupted', 'retried'].includes(t.status),
+        )
+        .map((t) => ({ r, t })),
+    )
+    .sort(
+      (a, b) =>
+        Number(b.t.status === 'failed') - Number(a.t.status === 'failed'),
+    );
+  if (alerts.length) {
+    lines.push(
+      '## Individual tests',
+      '',
+      '| Branch | Spec and test | Observation | Build |',
+      '|---|---|---|---|',
+    );
+    for (const { r, t } of alerts.slice(0, 10))
+      lines.push(
+        '| ' +
+          branch(r.key) +
+          ' | ' +
+          safe(t.spec) +
+          ' · ' +
+          safe(t.title) +
+          ' | ' +
+          t.status +
+          ' · ' +
+          (t.signal ?? 'Review') +
+          ' | ' +
+          link(r.key) +
+          ' |',
+      );
+    if (alerts.length > 10)
+      lines.push('', 'More observations in the branch details.');
+  }
+  const history = {
+    ...batch.history,
+    ...batch.comparisons,
+    ...Object.fromEntries(rows.map((r) => [r.key, r])),
+  };
+  const shifts = rows
+    .map((r) => ({ r, state: trends(r, history).split(' · ')[0] }))
+    .filter(({ state }) =>
+      ['New job failure', 'Repeated job failure', 'Recovered'].includes(state),
+    );
+  if (shifts.length)
+    lines.push(
+      '',
+      '## Changes over 15 days',
+      '',
+      ...shifts.map(
+        ({ r, state }) =>
+          '- ' + branch(r.key) + ' · ' + link(r.key) + ' — ' + state,
+      ),
+    );
+  lines.push('', '## Investigation details');
   for (const [b, group] of Map.groupBy(rows, (r) => branch(r.key))) {
-    lines.push('', '## ' + b, '', batch.review?.[b] ?? '', '');
+    lines.push(
+      '',
+      '<details><summary>' +
+        b +
+        ' · ' +
+        total(group).failed +
+        ' failed · ' +
+        (batch.review?.[b] ?? 'Build details') +
+        '</summary>',
+      '',
+    );
     const pending = group.filter(
       (r) =>
         ['FAILURE', 'ERROR', 'QUEUED'].includes(r.status) &&
@@ -362,6 +542,7 @@ export function report(
               (r.baseline_search ??
                 trends(r, {
                   ...batch.history,
+                  ...batch.comparisons,
                   ...Object.fromEntries(
                     Object.values(builds).map((x) => [x.key, x]),
                   ),
@@ -378,7 +559,7 @@ export function report(
         ]),
       );
     }
-    lines.push(...attention(group));
+    lines.push(...attention(group), '', '</details>', '');
   }
   const correlations = new Map<string, Set<string>>();
   for (const f of findings)
@@ -457,9 +638,60 @@ export function report(
           ' ms. Parallel timings overlap.',
       ]),
     );
+  lines.push(...maintenance(batch, related, stats, agentNotes));
   return lines.join('\n') + '\n';
 }
-export function daily(batch: Batch, state: History) {
+function maintenance(
+  batch: Batch,
+  related: Lookup | null,
+  stats: ReturnType<typeof metrics> | undefined,
+  agentNotes: string[],
+) {
+  const { builds } = batch;
+  const notes = new Set<string>();
+  if (stats?.failures)
+    notes.add(
+      stats.failures +
+        ' helper requests failed. Check affected reads and retry behavior.',
+    );
+  if (related && !related.complete)
+    notes.add(
+      'PR lookup was incomplete. Check API availability and pagination.',
+    );
+  if (
+    Object.values(builds).some((b) => b.baseline_search?.includes('incomplete'))
+  )
+    notes.add('Historical lookup was incomplete. Check Prow metadata access.');
+  if (
+    Object.values(builds).some(
+      (b) => b.revision?.provenance === 'branch fallback',
+    )
+  )
+    notes.add(
+      'Exact checkout unavailable for some builds. Publish the checked-out RHDH SHA in Prow metadata.',
+    );
+  if (Object.values(batch.review ?? {}).some((s) => s.includes('unavailable')))
+    notes.add('A Fullsend pass was unavailable. Check the failed branch job.');
+  for (const note of agentNotes) notes.add(safe(note));
+  return [
+    '',
+    '## Agent improvement notes',
+    '',
+    ...(notes.size
+      ? [
+          ...[...notes].slice(0, 6).map((n) => '- ' + n),
+          ...(notes.size > 6 ? ['Additional notes in report.json.'] : []),
+        ]
+      : ['No investigation issues reported.']),
+  ];
+}
+export function daily(
+  batch: Batch,
+  state: History,
+  related: Lookup | null = null,
+  stats?: ReturnType<typeof metrics>,
+  agentNotes: string[] = [],
+) {
   const now = batch.now ?? Date.now() / 1000;
   const rows = [
     ...new Map(
@@ -490,15 +722,15 @@ export function daily(batch: Batch, state: History) {
     const past = Object.values(state).filter(
       (r) =>
         branch(r.key) === b &&
-        r.start! >= now - 7 * 86400 &&
+        r.start! >= now - 15 * 86400 &&
         batch.jobs?.includes(job(r.key)),
     );
-    const week = total(past);
+    const period = total(past);
     lines.push(
-      'Observed seven-day coverage — ' +
-        week.passed +
+      'Observed 15-day coverage — ' +
+        period.passed +
         ' passed, ' +
-        week.failed +
+        period.failed +
         ' failed.',
       '',
     );
@@ -521,5 +753,6 @@ export function daily(batch: Batch, state: History) {
     }
     lines.push('', ...attention(group), '');
   }
+  lines.push(...maintenance(batch, related, stats, agentNotes));
   return lines.join('\n') + '\n';
 }

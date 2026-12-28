@@ -18,6 +18,8 @@ import type { Builds } from './prow.ts';
 export type Finding = {
   resolution: 'confirmed' | 'blocked' | 'continue';
   probe: string;
+  headline: string;
+  first_step: string;
   title: string;
   impact: string;
   priority: string;
@@ -96,9 +98,15 @@ const schema = JSON.parse(
     'utf8',
   ),
 );
-const valid = new Ajv2020().compile<{ findings: Finding[] }>(schema);
+const valid = new Ajv2020().compile<{
+  findings: Finding[];
+  agent_notes?: string[];
+}>(schema);
 export function validate(result: unknown, builds: Builds, reads: Reads) {
   if (!valid(result)) throw Error('Fullsend output failed schema validation');
+  for (const note of result.agent_notes ?? [])
+    if (sensitive.test(note) || /https?:\/\/|[\x00-\x1f]/i.test(note))
+      throw Error('Unsafe agent note');
   const required = new Set(
     Object.keys(builds).filter((key) => key.startsWith('F')),
   );
@@ -132,6 +140,8 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
       required.delete(key);
     }
     for (const value of [
+      finding.headline,
+      finding.first_step,
       finding.probe,
       finding.cause,
       finding.evidence,
@@ -154,7 +164,11 @@ export function readResult(dir: string, builds: Builds) {
   const result = JSON.parse(
     readFileSync(join(dir, 'agent-result.json'), 'utf8'),
   );
-  return { findings: validate(result, builds, reads), reads };
+  return {
+    findings: validate(result, builds, reads),
+    reads,
+    agent_notes: (result.agent_notes ?? []) as string[],
+  };
 }
 if (import.meta.main) {
   try {

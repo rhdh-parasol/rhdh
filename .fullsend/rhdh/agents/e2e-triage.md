@@ -52,6 +52,18 @@ findings for the supplied builds. Remaining continue findings are retried.
 Do not treat a missing final report as proof of success or failure. The junit
 view returns totals and only lists failures. Zero failures can mean many passes.
 
+Write headline as a short description of lost coverage or the observed symptom
+for the branch table. Use first_step for the shortest useful action. Reuse
+both verbatim for related jobs with the same impact and remedy. Keep branch
+and job IDs out of these fields. Reserve high priority for substantiated
+release risk, broad loss of coverage or material recurring defects.
+
+Include a top-level agent_notes array (empty if none). Give up to three
+short, concrete suggestions for improving this agent based on difficulties
+you actually encountered, such as a failed helper, unexpected output or
+an inaccessible artifact. Say what failed and how to improve it. Omit
+routine product findings, raw errors, sensitive data, paths and URLs.
+
 Write a plain-language title and impact for a release lead. Keep F and G
 identifiers in structured fields. State observed facts in evidence, the
 best supported explanation in cause, the strongest alternative you checked
@@ -67,6 +79,8 @@ Use the Bash tool to invoke the investigation helper directly. Replace the
 example IDs and paths with your selections. No dependency installation.
 
 ```sh
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" history F1
+node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" history F1 smoke-test.spec.ts --match 'test title'
 node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" overview F1
 node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" find F1 --glob '**/*.zip'
 node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" find F1 --glob '**/junit*.xml'
@@ -78,6 +92,11 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" read F1 'path/from/listing' --tail
 node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
 ```
 
+- history returns earlier builds of this exact job in the 15 days before
+  the failure. Supply a spec name or path and optionally a literal test
+  title substring. Follow next_skip with --skip. Targeted results reuse
+  known report locations. Missing matches cannot prove absence. History
+  is comparison context only. Cite primary observations using read.
 - Discovery fetches only metadata. overview samples three levels of arbitrary
   directories. Supply a folder to narrow overview, ls or find. ls lists one
   level. Infrastructure diagnostics and videos remain available on demand.

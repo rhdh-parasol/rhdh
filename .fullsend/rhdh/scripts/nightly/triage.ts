@@ -24,13 +24,14 @@ import {
 } from './prow.ts';
 import { readResult, type Reads, type Finding } from './validate.ts';
 import { lookup, changes } from './related.ts';
-import { backfill, enrich, previous, snapshot } from './quality.ts';
+import { compare, backfill, enrich, previous, snapshot } from './quality.ts';
 import { report, daily } from './report.ts';
 export { report };
 
 const day = 86400;
 export type Batch = {
   jobs?: string[];
+  comparisons?: History;
   now?: number;
   review?: Record<string, string>;
   history: History;
@@ -107,7 +108,8 @@ export function plan(rows: Run[], history: History) {
         (r) =>
           r.status === 'SUCCESS' &&
           r.key.startsWith(job + '/') &&
-          r.start! < row.start!,
+          r.start! < row.start! &&
+          r.start! >= row.start! - 15 * day,
       )
       .sort((a, b) => b.start! - a.start!)[0];
     if (green) {
@@ -124,8 +126,15 @@ export function prepare(
   draft?: Finding[],
   priorReads?: Reads,
   followup = false,
+  comparisons: History = {},
 ) {
   const target = join(folder, 'target');
+  const history = Object.fromEntries(
+    Object.entries(builds)
+      .filter(([k]) => k.startsWith('F'))
+      .map(([id, b]) => [id, previous(b, Object.values(comparisons))]),
+  );
+  dump(join(target, 'history.json'), history);
   dump(join(target, 'evidence.json'), {
     builds,
     ...(priorReads ? { prior_reads: Object.values(priorReads), followup } : {}),
@@ -297,7 +306,12 @@ export function challenge(
   }
 }
 export function assemble(folder: string, batch: Batch) {
-  const result: Result = { findings: [], reads: {}, metrics: metrics(folder) };
+  const result: Result = {
+    agent_notes: [],
+    findings: [],
+    reads: {},
+    metrics: metrics(folder),
+  };
   batch.review = {};
   for (const branch of branches(batch.builds)) {
     const path = (pass: string) =>
@@ -314,6 +328,8 @@ export function assemble(folder: string, batch: Batch) {
     for (const pass of passes) {
       const data: Result = JSON.parse(readFileSync(path(pass), 'utf8'));
       if (pass === passes.at(-1)) result.findings.push(...data.findings);
+      for (const note of data.agent_notes ?? [])
+        result.agent_notes.push(branch + ' · ' + note);
       Object.assign(result.reads, data.reads);
       for (const key of Object.keys(
         result.metrics,
@@ -331,9 +347,12 @@ export async function finish(folder: string, output?: string, combine = false) {
   const iteration = output ? latest(output) : undefined;
   const stats = iteration ? metrics(iteration) : undefined;
   const aggregate = combine ? assemble(folder, batch) : undefined;
-  const { findings, reads } =
-    aggregate ??
-    (iteration ? readResult(iteration, builds) : { findings: [], reads: {} });
+  const {
+    findings,
+    reads,
+    agent_notes = [],
+  } = aggregate ??
+  (iteration ? readResult(iteration, builds) : { findings: [], reads: {} });
   const related =
     (output || combine) && findings.length && batch.related_prs
       ? await lookup(builds, findings)
@@ -357,7 +376,11 @@ export async function finish(folder: string, output?: string, combine = false) {
     probe: f.probe,
     jira_checked: false,
   }));
-  if (combine) writeFileSync(join(folder, 'daily.md'), daily(batch, state));
+  if (combine)
+    writeFileSync(
+      join(folder, 'daily.md'),
+      daily(batch, state, related, telemetry, agent_notes),
+    );
   dump(join(folder, 'report.json'), {
     runs: rows,
     job_count,
@@ -368,12 +391,13 @@ export async function finish(folder: string, output?: string, combine = false) {
     review: batch.review,
     jobs: batch.jobs,
     generated: batch.now,
+    agent_notes,
     metrics: telemetry,
     related,
   });
   writeFileSync(
     join(folder, 'summary.md'),
-    report(batch, findings, reads, related, telemetry),
+    report(batch, findings, reads, related, telemetry, agent_notes),
   );
 }
 function restore(folder: string) {
@@ -444,13 +468,29 @@ async function main() {
       return restore(folder);
     case 'stage': {
       const branch = process.env.BRANCH!;
-      const selected = split(currentBatch(folder).builds, branch);
+      const batch = currentBatch(folder);
+      const selected = split(batch.builds, branch);
       const prior = (name: string): Result =>
         JSON.parse(readFileSync(join(folder, name, 'result.json'), 'utf8'));
-      if (process.env.PASS === 'investigate') return prepare(folder, selected);
+      if (process.env.PASS === 'investigate')
+        return prepare(
+          folder,
+          selected,
+          undefined,
+          undefined,
+          false,
+          batch.comparisons,
+        );
       const draft = prior('draft');
       if (process.env.PASS === 'review')
-        return prepare(folder, selected, draft.findings, draft.reads);
+        return prepare(
+          folder,
+          selected,
+          draft.findings,
+          draft.reads,
+          false,
+          batch.comparisons,
+        );
       const review = prior('review');
       const open = new Set(
         review.findings
@@ -481,6 +521,7 @@ async function main() {
         review.findings.filter((f) => open.has(f.observations[0])),
         priorReads,
         true,
+        batch.comparisons,
       );
       return appendFileSync(process.env.GITHUB_OUTPUT!, 'needed=true\n');
     }
@@ -543,6 +584,7 @@ async function main() {
   const history = Object.fromEntries(
     Object.entries(saved).filter(([, r]) => r.start! > now - 30 * day),
   );
+  let comparisons: History = {};
   let rows: Run[],
     jobCount: number,
     jobs: string[] = [],
@@ -558,11 +600,25 @@ async function main() {
     if (args.quality) await enrich(rows, history);
     builds = plan(rows, history);
     if (args.quality) {
-      await backfill(builds);
+      comparisons = await backfill(builds, undefined, undefined, {
+        ...history,
+        ...Object.fromEntries(rows.map((r) => [r.key, r])),
+      });
+      for (const [id, b] of Object.entries(builds)) {
+        if (!id.startsWith('F')) continue;
+        const row = rows.find((r) => r.key === b.key);
+        if (row?.inventory) {
+          row.inventory.signals = [];
+          for (const t of row.inventory.tests) delete t.signal;
+          compare(row, previous(row, Object.values(comparisons)));
+          b.quality = snapshot(row);
+        }
+      }
       await changes(builds);
     }
   }
   dump(join(folder, 'batch.json'), {
+    comparisons,
     history,
     rows,
     builds,
@@ -572,7 +628,7 @@ async function main() {
     offline: !!args.replay,
     related_prs: args['related-prs'],
   } satisfies Batch);
-  prepare(folder, builds);
+  prepare(folder, builds, undefined, undefined, false, comparisons);
   await finish(folder);
   console.log(jobCount + ' jobs discovered', counts(rows));
   if (process.env.GITHUB_OUTPUT) {
