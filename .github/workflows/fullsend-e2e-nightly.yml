@@ -52,7 +52,10 @@ jobs:
       - run: node "$NIGHTLY/setup.ts"
       - run: node --test "$NIGHTLY"/*.test.ts
 
-  triage:
+  discover:
+    outputs:
+      branches: ${{ steps.collect.outputs.branches }}
+      errors: ${{ steps.collect.outputs.errors }}
     needs: test
     # PR runs discover current nightlies independently of scheduled state.
     if: >-
@@ -68,7 +71,6 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-      id-token: write
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -92,15 +94,56 @@ jobs:
           SCOPE: ${{ github.event_name == 'schedule' && vars.E2E_TRIAGE_SCOPE || inputs.scope || 'all' }}
           INVENTORY_TOKEN: ${{ github.token }}
           PROW_URL: ${{ inputs.prow_url }}
-        run: node "$NIGHTLY/triage.ts" collect --related-prs --scope "$SCOPE" --url "$PROW_URL"
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          options=()
+          if [[ "$DRY_RUN" != true ]]; then options+=(--quality); fi
+          node "$NIGHTLY/triage.ts" collect --related-prs --scope "$SCOPE" --url "$PROW_URL" "${options[@]}"
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: investigation-plan
+          path: nightly/batch.json
+          overwrite: true
+          retention-days: 1
+
+  investigate:
+    needs: discover
+    if: needs.discover.outputs.branches != '[]' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        branch: ${{ fromJSON(needs.discover.outputs.branches || '[]') }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      BRANCH: ${{ matrix.branch }}
+      PASS: investigate
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
+      - name: Prepare isolated branch evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name investigation-plan --dir nightly
+          node "$NIGHTLY/triage.ts" stage
       - name: Restrict this run's artifacts to the validated report
-        if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
         run: node "$NIGHTLY/triage.ts" configure
 
       - name: Investigate selected builds with Fullsend
         id: diagnose
-        if: steps.collect.outputs.analyze == 'true' && !inputs.dry_run
         uses: fullsend-ai/fullsend@d11de3ea0dde5aa652110b6716c19e000c426df7 # v0.57.1
         env:
           ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
@@ -115,38 +158,138 @@ jobs:
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
 
-      - name: Verify observation coverage and render findings
-        if: steps.diagnose.outcome == 'success'
+      - name: Validate branch evidence
+        run: node "$NIGHTLY/triage.ts" verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PASS }}-${{ matrix.branch }}
+          path: nightly/result.json
+          overwrite: true
+          retention-days: 1
+          if-no-files-found: error
+
+  review:
+    needs: [discover, investigate]
+    if: >-
+      !cancelled() && needs.discover.result == 'success' &&
+      needs.discover.outputs.branches != '[]' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        branch: ${{ fromJSON(needs.discover.outputs.branches || '[]') }}
+    env:
+      BRANCH: ${{ matrix.branch }}
+      PASS: review
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
+      - name: Prepare isolated branch evidence
         env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name investigation-plan --dir nightly
+          gh run download "$GITHUB_RUN_ID" --name "investigate-$BRANCH" --dir nightly/draft
+          node "$NIGHTLY/triage.ts" stage
+      - name: Restrict this run's artifacts to the validated report
+        run: node "$NIGHTLY/triage.ts" configure
+
+      - name: Review branch diagnosis with Fullsend
+        id: diagnose
+        uses: fullsend-ai/fullsend@d11de3ea0dde5aa652110b6716c19e000c426df7 # v0.57.1
+        env:
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_PROJECT: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          CLOUD_ML_REGION: ${{ vars.FULLSEND_GCP_REGION }}
+        with:
+          agent: e2e-triage
+          role: triage
+          version: v0.57.1
+          fullsend-dir: .fullsend
+          target-repo: nightly/target
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+
+      - name: Validate branch evidence
+        run: node "$NIGHTLY/triage.ts" verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PASS }}-${{ matrix.branch }}
+          path: nightly/result.json
+          overwrite: true
+          retention-days: 1
+          if-no-files-found: error
+
+  report:
+    needs: [discover, investigate, review]
+    if: "!cancelled() && needs.discover.result == 'success'"
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node "$NIGHTLY/setup.ts"
+      - name: Consolidate available branch results
+        env:
+          GH_TOKEN: ${{ github.token }}
           PULL_LOOKUP_TOKEN: ${{ github.token }}
-        run: node "$NIGHTLY/triage.ts" finish
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name investigation-plan --dir nightly
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate --jq '.artifacts[].name' > artifacts.txt
+          while read -r name; do
+            if [[ "$name" =~ ^(investigate|review)-(main|release-[0-9]+(\.[0-9]+)*)$ ]]; then
+              gh run download "$GITHUB_RUN_ID" --name "$name" --dir "nightly/$name"
+            fi
+          done < artifacts.txt
+          node "$NIGHTLY/triage.ts" assemble
 
       - name: Write CI medic summary
-        if: always() && steps.collect.outcome == 'success'
         run: node "$NIGHTLY/triage.ts" summary
 
       - name: Save report
-        if: always() && steps.collect.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: nightly-triage
           retention-days: 14
           path: |
             nightly/summary.md
             nightly/report.json
+            nightly/daily.md
           if-no-files-found: error
 
       - name: Checkpoint completed scheduled work
-        if: always() && steps.collect.outcome == 'success' && github.event_name == 'schedule'
+        if: github.event_name == 'schedule'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: nightly-state
           path: nightly/state.json
           retention-days: 30
           if-no-files-found: error
 
       - name: Flag partial discovery or missing evidence
-        if: steps.collect.outputs.errors != '0'
+        if: needs.discover.outputs.errors != '0'
         env:
-          DISCOVERY_ERRORS: ${{ steps.collect.outputs.errors }}
+          DISCOVERY_ERRORS: ${{ needs.discover.outputs.errors }}
         run: node "$NIGHTLY/triage.ts" check

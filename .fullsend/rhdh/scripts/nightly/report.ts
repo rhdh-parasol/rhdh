@@ -1,0 +1,501 @@
+import { prefix, prow, type Run, type History } from './prow.ts';
+import type { Finding, Reads } from './validate.ts';
+import type { Lookup } from './related.ts';
+import type { Batch, metrics } from './triage.ts';
+import { previous } from './quality.ts';
+
+function safe(text: string) {
+  return text
+    .replace(/([\\\x60*_{}\[\]()|#])/g, '\\$1')
+    .replaceAll('@', ' at ')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#x27;');
+}
+const job = (key: string) => key.split('/')[0];
+const branch = (key: string) => job(key).slice(prefix.length).split('-e2e-')[0];
+const label = (key: string) =>
+  job(key)
+    .split('-e2e-')
+    .slice(1)
+    .join('-e2e-')
+    .replace(/-nightly$/, '')
+    .replaceAll('-', ' ')
+    .toUpperCase();
+function link(key: string) {
+  return key.includes('/')
+    ? '[' + label(key) + ' · ' + key.split('/')[1] + '](' + prow + key + ')'
+    : label(key);
+}
+function status(rows: Run[], ...states: string[]) {
+  return rows.filter((r) => states.includes(r.status)).length;
+}
+function total(rows: Run[]) {
+  const passed = status(rows, 'SUCCESS'),
+    failed = status(rows, 'FAILURE', 'ERROR', 'QUEUED');
+  return {
+    passed,
+    failed,
+    rate:
+      passed + failed
+        ? Math.round((100 * passed) / (passed + failed)) + '%'
+        : '—',
+  };
+}
+function header(batch: Batch, rows: Run[], scope: string) {
+  const jobs = batch.jobs?.length
+    ? batch.jobs
+    : [...new Set(rows.map((r) => job(r.key)))];
+  const { passed, failed } = total(rows);
+  const covered = new Set(
+    rows.filter((r) => r.key.includes('/')).map((r) => job(r.key)),
+  );
+  const errors = status(
+    rows,
+    'MISSING_START',
+    'METADATA_ERROR',
+    'DISCOVERY_ERROR',
+  );
+  const lines = [
+    '# RHDH nightly quality · ' + scope,
+    '',
+    new Date((batch.now ?? Date.now() / 1000) * 1000)
+      .toISOString()
+      .slice(0, 16)
+      .replace('T', ' ') + ' UTC',
+    '',
+    '**' +
+      (failed
+        ? 'Attention required'
+        : errors
+          ? 'Incomplete discovery'
+          : passed
+            ? 'No failed builds in this selection'
+            : 'No completed results') +
+      '** — ' +
+      passed +
+      ' passed, ' +
+      failed +
+      ' failed, ' +
+      status(rows, 'PENDING') +
+      ' running, ' +
+      status(rows, 'ABORTED') +
+      ' aborted.',
+    '',
+    batch.job_count +
+      ' configured jobs · ' +
+      covered.size +
+      ' represented by builds · ' +
+      errors +
+      ' discovery gaps. Pass rates use completed passes and failures only.',
+    '',
+    '| Branch | Configured jobs | Passed | Failed | Pass rate |',
+    '|---|---:|---:|---:|---:|',
+  ];
+  for (const b of [...new Set(jobs.map(branch))].sort()) {
+    const r = total(rows.filter((x) => branch(x.key) === b));
+    lines.push(
+      '| ' +
+        b +
+        ' | ' +
+        jobs.filter((j) => branch(j) === b).length +
+        ' | ' +
+        r.passed +
+        ' | ' +
+        r.failed +
+        ' | ' +
+        r.rate +
+        ' |',
+    );
+  }
+  return lines;
+}
+function attention(rows: Run[]) {
+  const tests = rows.flatMap((row) =>
+    (row.inventory?.tests ?? []).map((test) => ({ row, test })),
+  );
+  const interesting = tests.filter(
+    ({ test: t }) =>
+      t.signal || ['failed', 'interrupted', 'retried'].includes(t.status),
+  );
+  const count = (s: string) =>
+    tests.filter(({ test }) => test.status === s).length;
+  const lines = [
+    '### Test quality',
+    '',
+    tests.length +
+      ' reported test executions · ' +
+      count('failed') +
+      ' failed · ' +
+      count('retried') +
+      ' passed after explicit retry · ' +
+      count('interrupted') +
+      ' interrupted · ' +
+      count('skipped') +
+      ' skipped.',
+    '',
+    rows.filter((x) => x.inventory?.coverage === 'available').length +
+      ' builds have readable spec reports without detected scan gaps. Missing reports or retry markers leave coverage uncertain.',
+  ];
+  for (const row of rows)
+    for (const issue of row.inventory?.signals ?? [])
+      lines.push('- ' + link(row.key) + ' — ' + issue);
+  if (interesting.length) {
+    lines.push('', '| Test | Project | Status | Build |', '|---|---|---|---|');
+    for (const { row, test: t } of interesting.slice(0, 30)) {
+      lines.push(
+        '| ' +
+          safe(t.spec) +
+          ' · ' +
+          safe(t.title) +
+          ' | ' +
+          safe(t.project) +
+          ' | ' +
+          t.status +
+          ' · ' +
+          (t.signal ?? 'Review') +
+          ' | ' +
+          link(row.key) +
+          ' |',
+      );
+    }
+    if (interesting.length > 30)
+      lines.push('', 'Additional test signals are in the JSON inventory.');
+  }
+  return lines;
+}
+function details(title: string, body: string[]) {
+  return [
+    '',
+    '<details><summary>' + title + '</summary>',
+    '',
+    ...body,
+    '',
+    '</details>',
+    '',
+  ];
+}
+function trends(row: Run, history: History) {
+  if (!['SUCCESS', 'FAILURE', 'ERROR', 'QUEUED'].includes(row.status))
+    return 'Awaiting a completed result';
+  const earlier = previous(row, Object.values(history));
+  if (!earlier.length) return 'No prior baseline';
+  const green = earlier.find((r) => r.status === 'SUCCESS');
+  const prior = earlier[0];
+  const state =
+    row.status === 'SUCCESS'
+      ? prior.status === 'SUCCESS'
+        ? 'Passed'
+        : 'Recovered'
+      : prior.status === 'SUCCESS'
+        ? 'New job failure'
+        : green
+          ? 'Repeated job failure'
+          : 'No recent green';
+  return state + (green ? ' · [Last green](' + prow + green.key + ')' : '');
+}
+export function report(
+  batch: Batch,
+  findings: Finding[],
+  reads: Reads,
+  related: Lookup | null,
+  stats?: ReturnType<typeof metrics>,
+) {
+  const { rows, builds } = batch;
+  const lines = header(batch, rows, 'investigation');
+  const order = ['high', 'medium', 'low'];
+  const sorted = [...findings].sort(
+    (a, b) => order.indexOf(a.priority) - order.indexOf(b.priority),
+  );
+  const owner = (f: Finding) => builds[f.observations[0]].branch;
+  const diagnosed = new Set(
+    findings
+      .filter((f) => f.category !== 'unknown')
+      .flatMap((f) => f.observations),
+  );
+  lines.push(
+    '',
+    diagnosed.size +
+      ' failed builds with diagnoses · ' +
+      findings.length +
+      ' findings · ' +
+      status(rows, 'QUEUED') +
+      ' queued. This batch excludes previously processed builds. See the rolling report for recent history.',
+    '',
+  );
+  if (!findings.length && Object.keys(builds).length)
+    lines.push(
+      '**No validated analysis.** These failures remain eligible for investigation.',
+    );
+  if (sorted.length) {
+    lines.push(
+      '## Actions for the team',
+      '',
+      'Suggested priorities and ownership. Jira has not been checked or updated.',
+      '',
+    );
+    for (const f of sorted)
+      lines.push(
+        '- [ ] **' +
+          owner(f) +
+          ' · ' +
+          f.priority +
+          '** — ' +
+          safe(f.title) +
+          ' · ' +
+          safe(f.owner) +
+          ' · ' +
+          f.action.replaceAll('_', ' ').toLowerCase() +
+          '. ' +
+          safe(f.next_check),
+      );
+  }
+  for (const [b, group] of Map.groupBy(rows, (r) => branch(r.key))) {
+    lines.push('', '## ' + b, '', batch.review?.[b] ?? '', '');
+    const pending = group.filter(
+      (r) =>
+        ['FAILURE', 'ERROR', 'QUEUED'].includes(r.status) &&
+        !Object.entries(builds).some(
+          ([id, v]) => v.key === r.key && diagnosed.has(id),
+        ),
+    );
+    if (pending.length)
+      lines.push(
+        '**Unresolved or queued** — ' +
+          pending.map((r) => link(r.key)).join(', '),
+        '',
+      );
+    for (const f of sorted.filter((f) => owner(f) === b)) {
+      const affected = f.observations.map((id) => builds[id]);
+      lines.push(
+        '### ' + safe(f.title),
+        '',
+        safe(f.impact),
+        '',
+        affected.map((r) => link(r.key)).join(' · '),
+        '',
+        '**Observed** — ' + safe(f.evidence),
+        '',
+        '**Assessment** — ' +
+          safe(f.cause) +
+          ' (' +
+          f.confidence +
+          ' confidence).',
+        '',
+        '**Next step** — ' + safe(f.next_check),
+        '',
+      );
+      for (const m of related?.matches ?? [])
+        if (affected.some((r) => r.key === m.build))
+          lines.push(
+            '- [PR #' +
+              m.pr +
+              '](https://github.com/redhat-developer/rhdh/pull/' +
+              m.pr +
+              ') · ' +
+              m.match +
+              ' · ' +
+              (m.state ?? 'open') +
+              ' · ' +
+              (m.branch ?? b) +
+              '. Verify relevance and branch applicability.',
+          );
+      const evidence = f.citations.map((id) => {
+        const item = reads[id],
+          r = builds[item.case];
+        const url = item.source_ref
+          ? 'https://github.com/redhat-developer/rhdh/blob/' +
+            item.source_ref +
+            '/'
+          : 'https://storage.googleapis.com/test-platform-results-public/logs/' +
+            r.key +
+            '/';
+        const filename =
+          item.path && !item.removed
+            ? '[' + safe(item.name) + '](' + url + item.path + ')'
+            : safe(item.name);
+        return (
+          '- ' +
+          label(r.key) +
+          ' · ' +
+          filename +
+          ' · ' +
+          item.view +
+          (item.removed ? ' · removed by Prow' : '')
+        );
+      });
+      lines.push(
+        ...details('Evidence and remaining questions', [
+          'Stage — ' + f.stage + ' · ' + f.category.replaceAll('_', ' '),
+          '',
+          'Evidence gap — ' + safe(f.gap),
+          '',
+          'Alternative considered — ' + safe(f.review),
+          '',
+          ...affected.map(
+            (r) =>
+              '- ' +
+              label(r.key) +
+              ' · ' +
+              trends(r, {
+                ...batch.history,
+                ...Object.fromEntries(rows.map((x) => [x.key, x])),
+              }) +
+              ' · Test source ' +
+              (r.revision?.sha
+                ? '[checkout](https://github.com/redhat-developer/rhdh/commit/' +
+                  r.revision.sha +
+                  ')'
+                : (r.revision?.provenance ?? 'unverified')),
+          ),
+          ...new Set(evidence),
+        ]),
+      );
+    }
+    lines.push(...attention(group));
+  }
+  const correlations = new Map<string, Set<string>>();
+  for (const f of findings)
+    for (const id of f.observations) {
+      const key =
+        f.category +
+        ' · ' +
+        f.stage +
+        ' · ' +
+        label(builds[id].key).replace(/V\d+ \d+ /, '');
+      const branches = correlations.get(key) ?? new Set<string>();
+      branches.add(owner(f));
+      correlations.set(key, branches);
+    }
+  const leads = [...correlations].filter(([, set]) => set.size > 1);
+  if (leads.length)
+    lines.push(
+      '',
+      '## Cross-branch leads',
+      '',
+      'Shared symptoms need separate verification on each branch.',
+      ...leads.map(([k, set]) => '- ' + k + ' — ' + [...set].join(', ')),
+    );
+  if (related && !related.complete) lines.push('', 'PR lookup was incomplete.');
+  const represented = new Set(rows.map((r) => job(r.key)));
+  lines.push(
+    ...details('Build coverage and evidence index', [
+      ...rows.map(
+        (r) =>
+          '- ' +
+          link(r.key) +
+          ' · ' +
+          r.status +
+          ' · test inventory ' +
+          (r.inventory?.coverage ?? 'not collected'),
+      ),
+      ...(batch.jobs ?? [])
+        .filter((j) => !represented.has(j))
+        .map(
+          (j) =>
+            '- ' +
+            branch(j) +
+            ' · ' +
+            label(j) +
+            ' · ' +
+            (Object.values(batch.history).some((r) => job(r.key) === j)
+              ? 'prior history, no new result'
+              : 'no result in this window'),
+        ),
+      ...new Set(
+        Object.values(reads).map((r) => '- ' + safe(r.name) + ' · ' + r.view),
+      ),
+    ]),
+  );
+  if (stats?.calls)
+    lines.push(
+      ...details('Agent diagnostics for selected passes', [
+        stats.calls +
+          ' calls · ' +
+          stats.requests +
+          ' requests · ' +
+          stats.hits +
+          ' cache hits · ' +
+          stats.bytes +
+          ' bytes · ' +
+          stats.failures +
+          ' request failures.',
+        'Helper time ' +
+          stats.elapsed_ms +
+          ' ms. Metadata ' +
+          stats.metadata_ms +
+          ' ms, downloads ' +
+          stats.download_ms +
+          ' ms, trace opens ' +
+          stats.trace_open_ms +
+          ' ms. Parallel timings overlap.',
+      ]),
+    );
+  return lines.join('\n') + '\n';
+}
+export function daily(batch: Batch, state: History) {
+  const now = batch.now ?? Date.now() / 1000;
+  const rows = [
+    ...new Map(
+      [
+        ...Object.values(state),
+        ...batch.rows.map((r) => ({
+          ...r,
+          notes: state[r.key]?.notes ?? r.notes,
+        })),
+      ]
+        .filter(
+          (r) =>
+            r.start &&
+            r.start >= now - 86400 &&
+            batch.jobs?.includes(job(r.key)),
+        )
+        .map((r) => [r.key, r]),
+    ).values(),
+  ];
+  const lines = header(batch, rows, 'last 24 hours');
+  lines.push(
+    '',
+    'Rolling scheduled history is limited to observed builds. PR and manual runs have isolated history.',
+    '',
+  );
+  for (const [b, group] of Map.groupBy(rows, (r) => branch(r.key))) {
+    lines.push('## ' + b, '');
+    const past = Object.values(state).filter(
+      (r) =>
+        branch(r.key) === b &&
+        r.start! >= now - 7 * 86400 &&
+        batch.jobs?.includes(job(r.key)),
+    );
+    const week = total(past);
+    lines.push(
+      'Observed seven-day coverage — ' +
+        week.passed +
+        ' passed, ' +
+        week.failed +
+        ' failed.',
+      '',
+    );
+    for (const row of group) {
+      const signal = trends(row, state);
+      if (row.status === 'SUCCESS' && !signal.startsWith('Recovered')) continue;
+      lines.push('- ' + link(row.key) + ' · ' + row.status + ' · ' + signal);
+      for (const note of row.notes ?? [])
+        lines.push(
+          '  - **' +
+            safe(note.title) +
+            '** — ' +
+            safe(note.impact) +
+            ' ' +
+            safe(note.next) +
+            ' (' +
+            safe(note.action) +
+            ')',
+        );
+    }
+    lines.push('', ...attention(group), '');
+  }
+  return lines.join('\n') + '\n';
+}

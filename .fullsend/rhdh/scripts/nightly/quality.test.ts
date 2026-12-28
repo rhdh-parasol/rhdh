@@ -1,0 +1,99 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { revision, junit, compare, previous } from './quality.ts';
+import { plan, split } from './triage.ts';
+import { prefix, type Run } from './prow.ts';
+
+const release = 'release-2.1',
+  sha = 'a'.repeat(40);
+test('checkout is bound to the RHDH branch and conflicts block source', () => {
+  const ref = {
+    org: 'redhat-developer',
+    repo: 'rhdh',
+    base_sha: sha,
+    base_ref: release,
+  };
+  const meta = { spec: { extra_refs: [ref] } };
+  assert.equal(revision(release, [meta]).sha, sha);
+  assert.equal(revision('main', [meta]).provenance, 'conflict');
+  assert.equal(
+    revision(release, [
+      meta,
+      { repos: { 'redhat-developer/rhdh': release + ':' + 'b'.repeat(40) } },
+    ]).provenance,
+    'conflict',
+  );
+  assert.equal(
+    revision(release, [
+      {
+        repo: 'another',
+        repos: { 'redhat-developer/rhdh': release },
+        'repo-commit': sha,
+      },
+    ]).provenance,
+    'branch fallback',
+  );
+});
+function cases(contents: string) {
+  return junit(
+    '<testsuite hostname="chrome" name="foo.spec.ts">' +
+      contents +
+      '</testsuite>',
+    'reports/junit.xml',
+  );
+}
+test('JUnit distinguishes retries, interruptions and skips without inferring from prose', () => {
+  assert.deepEqual(
+    cases(
+      '<testcase name="ok"/><testcase name="bad"><failure/></testcase><testcase name="skip"><skipped/></testcase><testcase name="retry"><property name="retry" value="1"/></testcase><testcase name="stop"><error type="interrupted"/></testcase>',
+    ).map((t) => t.status),
+    ['passed', 'failed', 'skipped', 'retried', 'interrupted'],
+  );
+  assert.deepEqual(junit('<testcase name="infrastructure"/>', 'junit.xml'), []);
+  assert.throws(() => cases('<testcase>'));
+});
+function build(branch: string, n: number, failed = true): Run {
+  return {
+    key:
+      prefix +
+      branch +
+      '-e2e-ocp-helm-nightly/' +
+      (2135949171880890368n + BigInt(n)),
+    start: n,
+    status: failed ? 'FAILURE' : 'SUCCESS',
+    inventory: {
+      tests: cases(
+        '<testcase name="test">' + (failed ? '<failure/>' : '') + '</testcase>',
+      ),
+      reports: [],
+      signals: [],
+      coverage: 'available',
+    },
+  };
+}
+test('history is strictly earlier and job-specific', () => {
+  const first = build(release, 1, false),
+    bad = build(release, 2),
+    again = build(release, 3),
+    good = build(release, 4, false);
+  const past = previous(again, [first, bad, build('main', 2), good, again]);
+  assert.deepEqual(past, [bad, first]);
+  compare(again, past);
+  compare(good, [again]);
+  compare(bad, [first]);
+  assert.equal(again.inventory?.tests[0].signal, 'Intermittent');
+  assert.equal(good.inventory?.tests[0].signal, 'Recovered');
+  assert.equal(bad.inventory?.tests[0].signal, 'New failure');
+});
+test('each release gets its own slots and green comparison', () => {
+  const rows = [
+    ...Array.from({ length: 7 }, (_, i) => build('main', i)),
+    build(release, 1, false),
+    build(release, 8),
+  ];
+  const all = plan(rows, {});
+  assert.equal(rows[6].status, 'QUEUED');
+  assert.equal(Object.keys(split(all, 'main')).length, 6);
+  assert.deepEqual(Object.keys(split(all, release)), ['F7', 'G7']);
+  assert.throws(() => split(all, 'release-1.0'));
+});

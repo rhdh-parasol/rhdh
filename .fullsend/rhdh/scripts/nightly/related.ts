@@ -1,4 +1,4 @@
-import { github, type Builds } from './prow.ts';
+import { github, pooled, type Builds } from './prow.ts';
 import type { Finding } from './validate.ts';
 
 type Pull = {
@@ -6,8 +6,15 @@ type Pull = {
   title: string;
   body: string | null;
   base: { ref: string };
+  merged_at?: string | null;
 };
-type Match = { pr: number; build: string; match: string };
+type Match = {
+  pr: number;
+  build: string;
+  match: string;
+  state?: string;
+  branch?: string;
+};
 export type Lookup = { complete: boolean; matches: Match[] };
 const repo = 'redhat-developer/rhdh';
 async function* openPulls() {
@@ -20,6 +27,40 @@ async function* openPulls() {
     if (pulls.length < 100) return;
   }
   throw Error('Incomplete GitHub listing');
+}
+async function* candidates() {
+  yield* openPulls();
+  const recent = (await github(
+    repo + '/pulls?state=closed&sort=updated&direction=desc&per_page=100',
+    process.env.PULL_LOOKUP_TOKEN,
+  )) as Pull[];
+  yield* recent.filter((p) => p.merged_at);
+}
+export async function changes(builds: Builds) {
+  await pooled(Object.values(builds), 3, async (r) => {
+    const from = r.last_green && builds[r.last_green]?.revision?.sha,
+      to = r.revision?.sha;
+    if (from && to && from !== to) {
+      try {
+        const diff = (await github(
+          repo + '/compare/' + from + '...' + to,
+          process.env.INVENTORY_TOKEN,
+        )) as { total_commits: number; files: { filename: string }[] };
+        r.changes = {
+          from,
+          to,
+          commits: diff.total_commits,
+          files: diff.files
+            .map((f) => f.filename)
+            .filter((p) => /^[\w./-]{1,250}$/.test(p))
+            .slice(0, 60),
+        };
+      } catch {
+        /* Missing comparisons must not discard the investigation. */
+      }
+    }
+    return [];
+  });
 }
 function* references(
   id: string,
@@ -39,7 +80,7 @@ function* references(
 export async function lookup(
   builds: Builds,
   findings: Finding[],
-  pulls: AsyncIterable<Pull> | Pull[] = openPulls(),
+  pulls: AsyncIterable<Pull> | Pull[] = candidates(),
 ): Promise<Lookup> {
   const matches: Match[] = [];
   try {
@@ -48,7 +89,17 @@ export async function lookup(
         throw Error('Invalid PR number');
       const text = pull.title + '\n' + (pull.body ?? '');
       for (const [id, info] of Object.entries(builds)) {
-        if (!id.startsWith('F') || info.branch !== pull.base.ref) continue;
+        if (!id.startsWith('F')) continue;
+        const other = info.branch !== pull.base.ref;
+        if (
+          other &&
+          !(
+            pull.merged_at &&
+            pull.base.ref === 'main' &&
+            info.branch !== 'main'
+          )
+        )
+          continue;
         for (const [match, ref] of references(id, info.key, findings)) {
           // References have a restricted alphabet. Only dots need escaping.
           if (
@@ -56,7 +107,13 @@ export async function lookup(
               '(?<![\\w.-])' + ref.replaceAll('.', '\\.') + '(?![\\w-])',
             ).test(text)
           ) {
-            matches.push({ pr: pull.number, build: info.key, match });
+            matches.push({
+              pr: pull.number,
+              build: info.key,
+              match: other ? 'possible backport lead by ' + match : match,
+              state: pull.merged_at ? 'merged' : 'open',
+              branch: pull.base.ref,
+            });
             break;
           }
         }

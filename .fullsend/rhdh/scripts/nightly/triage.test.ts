@@ -31,6 +31,14 @@ const job = prefix + 'main-e2e-ocp-helm-nightly',
   key = job + '/' + build;
 const row: Run = { key, status: 'FAILURE', start: 100 };
 const finding: Finding = {
+  title: 'Runtime validation timed out',
+  impact: 'Incomplete testing',
+  owner: 'QE automation',
+  priority: 'high',
+  stage: 'test',
+  gap: 'Cause is unknown',
+  review: 'Check alternate causes',
+  action: 'INVESTIGATE',
   category: 'timeout',
   confidence: 'medium',
   observations: ['F1'],
@@ -487,5 +495,59 @@ test('run native CLI, sandbox helper, executable validator and newest iteration 
     JSON.parse(readFileSync(join(cwd, 'nightly/state.json'), 'utf8'))[key]
       .status,
     'FAILURE',
+  );
+});
+test('review supersedes original and daily retains action for current build', async (t) => {
+  const { assemble, metrics, prepare } = await import('./triage.ts');
+  const { daily } = await import('./report.ts');
+  const folder = mkdtempSync(join(tmpdir(), 'review-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const batch: import('./triage.ts').Batch = {
+    rows: [row],
+    history: {},
+    builds: plan([row], {}),
+    jobs: [job],
+    now: 101,
+    job_count: 1,
+    offline: false,
+    related_prs: false,
+  };
+  prepare(folder, batch.builds, [finding]);
+  assert.ok(
+    !(
+      'citations' in
+      JSON.parse(readFileSync(join(folder, 'target/evidence.json'), 'utf8'))
+        .review_draft[0]
+    ),
+  );
+  for (const pass of ['investigate', 'review']) {
+    const path = join(folder, pass + '-main');
+    mkdirSync(path);
+    writeFileSync(
+      join(path, 'result.json'),
+      JSON.stringify({
+        findings: [{ ...finding, title: pass }],
+        reads,
+        metrics: metrics(folder),
+      }),
+    );
+    assert.equal(assemble(folder, batch).findings[0].title, pass);
+    assert.equal(
+      batch.review?.main,
+      pass === 'review' ? 'Reviewed' : 'Review unavailable',
+    );
+  }
+  assert.ok(daily(batch, checkpoint(batch, [finding])).includes(finding.title));
+});
+test('diagnoses cannot group observations across branches', () => {
+  const other = { ...row, key: key.replace('main', 'release-2.1') };
+  assert.throws(
+    () =>
+      validate(
+        { findings: [{ ...finding, observations: ['F1', 'F2'] }] },
+        plan([row, other], {}),
+        reads,
+      ),
+    /Mixed branches/,
   );
 });

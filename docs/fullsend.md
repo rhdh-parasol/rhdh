@@ -131,14 +131,32 @@ An unavailable inventory fails discovery. New jobs without a run appear
 as `NO_BUILDS`.
 
 The runner reads Prow listings, `started.json` and `finished.json` over the
-last 72 hours. It gives the agent only the build identities, timing and status
-metadata and the helper. A batch contains up to six failures, prioritizing
-fewer attempts and then older builds. Pending and queued builds are revisited
+last 72 hours. Each active branch gets its own queue of up to six failures per run,
+prioritizing fewer attempts and then older builds. Up to three branches run
+in parallel. A fresh Fullsend sandbox reviews each branch independently,
+with a draft stripped of citations. Its replacement must supply fresh
+evidence. Missing reviews leave the original findings visibly unreviewed. Pending and queued builds are revisited
 in the window. Scheduled runs alone restore and publish the `nightly-state`
 checkpoint. Completed builds are remembered for 30 days. Losing state can
 cause a 72-hour replay. Rejected analyses and failures without any cited
 reads remain eligible for retry. Each new failed build gets its own review
 even when an earlier failure looks similar.
+
+### Quality and reporting
+
+Outside dry runs, the collector checks checkout metadata and surveys XML
+from successful and failed builds with six concurrent workers. It considers
+up to 12 files per build, 2 MiB per file and 16 MiB total. It counts
+recognizable spec cases and explicit retries. Missing, partial or ambiguous
+reports limit comparisons. The agent can still inspect other paths.
+Signals use up to ten earlier observations of the exact job and its last
+observed green build. PR and manual runs have no scheduled history.
+
+Read summary.md for priorities, impact, recommended team, evidence and
+branch-specific next steps. daily.md covers the last 24 hours with observed
+seven-day totals. report.json includes test records and structured actions
+with jira_checked set to false. A human must check for existing issues and
+verify any proposed fix or backport. No Jira integration is enabled.
 
 ### How the agent investigates
 
@@ -167,20 +185,22 @@ and byte ranges. A server may decompress a file and ignore the requested
 range. The helper then caches the bounded response and returns only the
 requested slice. The agent can inspect text, JUnit reports, timing data and
 images. Images stay in private temporary storage for the agent's Read tool.
-Source lookups read public RHDH files at a specified commit or branch tip.
+Source lookups read public RHDH files at the Prow checkout SHA when available,
+otherwise at the matching branch tip. Conflicting metadata blocks access.
 A branch tip may differ from the revision under test.
 
 The helper caches selections within the batch. Individual ranges are limited
 to 4 MiB. A selected Playwright trace or WebM can use up to 24 MiB. The investigation
-shares a 48 MiB transfer budget and up to 140 cached requests.
+shares 48 MiB plus 8 MiB per additional failure, capped at 96 MiB, and up to 140 cached requests.
 An unavailable or redacted artifact is a gap in the evidence. A diagnosis
 requires a build artifact citation for every affected F. Multiple causes
 may share an F. The runner checks the schema, coverage and citation IDs
 against the helper's read index. These checks cannot establish whether
 the interpretation is correct. The runner also looks for exact build,
-deployment and spec references in open core PRs on the affected branch.
+deployment and spec references in open and recently merged core PRs.
+Merged main PRs are only leads for release branches.
 PR descriptions stay outside the agent. Transcript uploads are disabled.
-Only reports and scheduled state are published as workflow artifacts.
+Intermediate plans and branch results expire after one day. Reports expire after 14 days and scheduled state after 30 days.
 
 ### Helper performance
 

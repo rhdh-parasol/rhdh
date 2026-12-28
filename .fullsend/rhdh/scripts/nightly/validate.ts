@@ -16,6 +16,14 @@ import { sensitive } from './inspectors.ts';
 import type { Builds } from './prow.ts';
 
 export type Finding = {
+  title: string;
+  impact: string;
+  priority: string;
+  stage: string;
+  owner: string;
+  action: string;
+  gap: string;
+  review: string;
   observations: string[];
   citations: string[];
   category: string;
@@ -32,6 +40,7 @@ export type Reads = Record<
     bytes: number;
     view: string;
     source_ref: string;
+    path?: string;
     removed?: boolean;
   }
 >;
@@ -47,7 +56,10 @@ export function readIndex(log: string, builds: Builds): Reads {
     const { ref, bytes, view } = item;
     if (
       typeof ref !== 'string' ||
-      (ref && ref !== builds[item.case].branch && !/^[0-9a-f]{40}$/.test(ref))
+      (ref &&
+        (builds[item.case].revision?.provenance === 'conflict' ||
+          ref !==
+            (builds[item.case].revision?.sha ?? builds[item.case].branch)))
     )
       throw Error('Invalid source revision');
     if (
@@ -65,6 +77,9 @@ export function readIndex(log: string, builds: Builds): Reads {
     index[id] = {
       case: item.case,
       name,
+      ...(!sensitive.test(item.path) && /^[a-zA-Z0-9._/-]+$/.test(item.path)
+        ? { path: item.path }
+        : {}),
       bytes,
       view,
       source_ref: ref,
@@ -86,6 +101,10 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
     Object.keys(builds).filter((key) => key.startsWith('F')),
   );
   for (const finding of result.findings) {
+    if (
+      new Set(finding.observations.map((id) => builds[id]?.branch)).size !== 1
+    )
+      throw Error('Mixed branches');
     const inspected = new Set<string>();
     for (const id of finding.citations) {
       if (!Object.hasOwn(reads, id))
@@ -105,7 +124,16 @@ export function validate(result: unknown, builds: Builds, reads: Reads) {
         throw Error('Each diagnosis needs artifact evidence');
       required.delete(key);
     }
-    for (const value of [finding.cause, finding.evidence, finding.next_check]) {
+    for (const value of [
+      finding.cause,
+      finding.evidence,
+      finding.next_check,
+      finding.title,
+      finding.impact,
+      finding.gap,
+      finding.owner,
+      finding.review,
+    ]) {
       if (sensitive.test(value) || /https?:\/\/|[\x00-\x1f]/i.test(value))
         throw Error('Unsafe content in output');
     }

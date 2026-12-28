@@ -23,10 +23,16 @@ import {
   type History,
 } from './prow.ts';
 import { readResult, type Reads, type Finding } from './validate.ts';
-import { lookup, summary, type Lookup } from './related.ts';
+import { lookup, changes } from './related.ts';
+import { enrich, previous, snapshot } from './quality.ts';
+import { report, daily } from './report.ts';
+export { report };
 
 const day = 86400;
-type Batch = {
+export type Batch = {
+  jobs?: string[];
+  now?: number;
+  review?: Record<string, string>;
   history: History;
   rows: Run[];
   builds: Builds;
@@ -60,6 +66,8 @@ function metadata(row: Run) {
     start: row.start,
     end: row.end ?? undefined,
     status: row.status,
+    ...(row.revision ? { revision: row.revision } : {}),
+    ...(row.inventory ? { quality: snapshot(row) } : {}),
   };
 }
 export function plan(rows: Run[], history: History) {
@@ -71,13 +79,28 @@ export function plan(rows: Run[], history: History) {
         (history[a.key]?.attempts ?? 0) - (history[b.key]?.attempts ?? 0) ||
         a.start! - b.start!,
     );
-  for (const [i, row] of failures.entries()) {
-    if (i >= 6) {
+  const counts = new Map<string, number>();
+  let index = 0;
+  for (const row of failures) {
+    const branch = parseUrl(prow + row.key).branch;
+    const count = counts.get(branch) ?? 0;
+    if (count >= 6) {
       row.status = 'QUEUED';
       continue;
     }
+    counts.set(branch, count + 1);
+    const i = index++;
     const id = 'F' + (i + 1);
     builds[id] = metadata(row);
+    const past = previous(row, Object.values(history));
+    if (past.length)
+      builds[id].prior = past
+        .slice(0, 5)
+        .map(
+          (p) =>
+            p.status + ' ' + (p.notes?.map((n) => n.title).join(', ') ?? ''),
+        )
+        .join(' | ');
     const job = row.key.split('/')[0];
     const green = [...Object.values(history), ...rows]
       .filter(
@@ -95,9 +118,12 @@ export function plan(rows: Run[], history: History) {
   }
   return builds;
 }
-export function prepare(folder: string, builds: Builds) {
+export function prepare(folder: string, builds: Builds, draft?: Finding[]) {
   const target = join(folder, 'target');
-  dump(join(target, 'evidence.json'), { builds });
+  dump(join(target, 'evidence.json'), {
+    builds,
+    ...(draft ? { review_draft: draft.map(({ citations, ...f }) => f) } : {}),
+  });
   for (const file of ['artifacts.ts', 'inspectors.ts', 'discovery.ts']) {
     cpSync(join(import.meta.dirname, file), join(target, file));
   }
@@ -109,20 +135,6 @@ export function prepare(folder: string, builds: Builds) {
       recursive: true,
     });
   }
-}
-function link(key: string) {
-  return '[' + key.slice(prefix.length) + '](' + prow + key + ')';
-}
-function safe(text: string) {
-  // Escape Markdown first so a numeric HTML entity keeps its literal '#'.
-  return text
-    .replace(/([\\\x60*_{}\[\]()|#])/g, '\\$1')
-    .replaceAll('@', ' at ')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#x27;');
 }
 function counts(rows: Run[]) {
   const totals = new Map<string, number>();
@@ -162,115 +174,6 @@ export function metrics(output: string) {
   }
   return totals;
 }
-export function report(
-  batch: Batch,
-  findings: Finding[],
-  reads: Reads,
-  related: Lookup | null,
-  stats?: ReturnType<typeof metrics>,
-) {
-  const { rows, builds } = batch;
-  const lines = [
-    '## RHDH nightly E2E triage',
-    '',
-    'Jobs in scope ' +
-      batch.job_count +
-      ' · Findings ' +
-      findings.length +
-      ' · Selected reads ' +
-      Object.keys(reads).length,
-    '',
-    counts(rows) || 'No new builds in this window.',
-  ];
-  if (Object.keys(builds).length && !findings.length)
-    lines.push(
-      '',
-      '**No validated analysis.** These failures remain eligible for investigation.',
-    );
-  for (const f of findings) {
-    lines.push(
-      '',
-      '### ' + f.category + ' · ' + f.confidence + ' confidence',
-      '**Affected** — ' + f.observations.join(', '),
-      '',
-      safe(f.cause),
-      '',
-      safe(f.evidence),
-      '',
-      '**Next check** — ' + safe(f.next_check),
-      '',
-      '**Reads** — ' + (f.citations.join(', ') || 'No usable evidence'),
-    );
-  }
-  lines.push(...summary(related));
-  if (stats?.calls)
-    lines.push(
-      '',
-      '### Artifact helper performance',
-      '',
-      stats.calls +
-        ' calls · ' +
-        stats.requests +
-        ' requests · ' +
-        stats.hits +
-        ' cache hits · ' +
-        stats.bytes +
-        ' response bytes · ' +
-        stats.failures +
-        ' failed requests',
-      '',
-      stats.elapsed_ms +
-        ' ms across helper calls. Cumulative request time includes ' +
-        stats.metadata_ms +
-        ' ms for discovery and ' +
-        stats.download_ms +
-        ' ms for downloads. Trace opens took ' +
-        stats.trace_open_ms +
-        ' ms. Parallel requests can overlap.',
-    );
-  if (Object.keys(reads).length) {
-    lines.push(
-      '',
-      '### Selected evidence',
-      '',
-      '| Citation | File | View | Bytes read |',
-      '|---|---|---|---:|',
-    );
-    for (const [code, item] of Object.entries(reads)) {
-      const suffix =
-        (item.source_ref ? ' at ' + item.source_ref : '') +
-        (item.removed ? ' (removed by Prow)' : '');
-      lines.push(
-        '| ' +
-          [code, safe(item.name + suffix), item.view, item.bytes].join(' | ') +
-          ' |',
-      );
-    }
-  }
-  if (Object.keys(builds).length) {
-    lines.push('', '### Investigation scope', '');
-    for (const [id, build] of Object.entries(builds))
-      lines.push('- ' + id + ' · ' + link(build.key) + ' · ' + build.status);
-  }
-  if (rows.length) {
-    lines.push(
-      '',
-      '### Discovery',
-      '',
-      '| Job or build | Status |',
-      '|---|---|',
-    );
-    for (const { key, status } of rows)
-      lines.push(
-        '| ' +
-          (key.includes('/') ? link(key) : key) +
-          ' | ' +
-          safe(status) +
-          ' |',
-      );
-  }
-  return lines.join('\n') + '\n';
-}
 export function checkpoint(batch: Batch, findings: Finding[]) {
   const { history, builds, rows } = batch;
   const unresolved = new Set(
@@ -280,7 +183,9 @@ export function checkpoint(batch: Batch, findings: Finding[]) {
     Object.entries(builds)
       .filter(
         ([id]) =>
-          id.startsWith('F') && (!findings.length || unresolved.has(id)),
+          id.startsWith('F') &&
+          (!findings.some((f) => f.observations.includes(id)) ||
+            unresolved.has(id)),
       )
       .map(([, b]) => b.key),
   );
@@ -294,7 +199,27 @@ export function checkpoint(batch: Batch, findings: Finding[]) {
         status: 'RETRY',
         attempts: (history[key]?.attempts ?? 0) + 1,
       };
-    else if (terminal.has(row.status)) updated[key] = row;
+    else if (terminal.has(row.status)) {
+      const id = Object.keys(builds).find(
+        (k) => builds[k].key === key && k.startsWith('F'),
+      );
+      updated[key] = {
+        ...row,
+        ...(id
+          ? {
+              notes: findings
+                .filter((f) => f.observations.includes(id))
+                .map((f) => ({
+                  title: f.title,
+                  category: f.category,
+                  impact: f.impact,
+                  action: f.action,
+                  next: f.next_check,
+                })),
+            }
+          : {}),
+      };
+    }
   }
   return updated;
 }
@@ -311,32 +236,99 @@ function latest(output: string) {
   if (!last) throw Error('Fullsend produced no findings');
   return join(output, dirname(last));
 }
-export async function finish(folder: string, output?: string) {
+type Result = ReturnType<typeof readResult> & {
+  metrics: ReturnType<typeof metrics>;
+};
+export function split(builds: Builds, branch: string) {
+  const selected = Object.fromEntries(
+    Object.entries(builds).filter(([, r]) => r.branch === branch),
+  );
+  if (!Object.keys(selected).length) throw Error('Unknown branch');
+  return selected;
+}
+function currentBatch(folder: string): Batch {
+  return JSON.parse(readFileSync(join(folder, 'batch.json'), 'utf8'));
+}
+function branches(builds: Builds) {
+  return [...new Set(Object.values(builds).map((b) => b.branch))];
+}
+export function assemble(folder: string, batch: Batch) {
+  const result: Result = { findings: [], reads: {}, metrics: metrics(folder) };
+  batch.review = {};
+  for (const branch of branches(batch.builds)) {
+    const path = (pass: string) =>
+      join(folder, pass + '-' + branch, 'result.json');
+    const chosen = existsSync(path('review'))
+      ? 'review'
+      : existsSync(path('investigate'))
+        ? 'investigate'
+        : '';
+    batch.review[branch] =
+      chosen === 'review'
+        ? 'Reviewed'
+        : chosen
+          ? 'Review unavailable'
+          : 'Investigation unavailable';
+    if (!chosen) continue;
+    const data: Result = JSON.parse(readFileSync(path(chosen), 'utf8'));
+    result.findings.push(...data.findings);
+    Object.assign(result.reads, data.reads);
+    for (const key of Object.keys(
+      result.metrics,
+    ) as (keyof Result['metrics'])[])
+      result.metrics[key] += data.metrics[key];
+  }
+  return result;
+}
+export async function finish(folder: string, output?: string, combine = false) {
   const batch: Batch = JSON.parse(
     readFileSync(join(folder, 'batch.json'), 'utf8'),
   );
   const { rows, builds, job_count } = batch;
   const iteration = output ? latest(output) : undefined;
   const stats = iteration ? metrics(iteration) : undefined;
-  const { findings, reads } = iteration
-    ? readResult(iteration, builds)
-    : { findings: [], reads: {} };
+  const aggregate = combine ? assemble(folder, batch) : undefined;
+  const { findings, reads } =
+    aggregate ??
+    (iteration ? readResult(iteration, builds) : { findings: [], reads: {} });
   const related =
-    output && batch.related_prs ? await lookup(builds, findings) : null;
-  if (!batch.offline)
-    dump(join(folder, 'state.json'), checkpoint(batch, findings));
+    (output || combine) && findings.length && batch.related_prs
+      ? await lookup(builds, findings)
+      : null;
+  const state = checkpoint(batch, findings);
+  if (!batch.offline) dump(join(folder, 'state.json'), state);
+  const telemetry = aggregate?.metrics ?? stats;
+  const actions = findings.map((f) => ({
+    branch: builds[f.observations[0]].branch,
+    title: f.title,
+    action: f.action,
+    impact: f.impact,
+    owner: f.owner,
+    priority: f.priority,
+    facts: f.evidence,
+    hypothesis: f.cause,
+    uncertainty: f.gap,
+    next: f.next_check,
+    builds: f.observations.map((id) => prow + builds[id].key),
+    jira_checked: false,
+  }));
+  if (combine) writeFileSync(join(folder, 'daily.md'), daily(batch, state));
   dump(join(folder, 'report.json'), {
     runs: rows,
     job_count,
     builds,
     findings,
     reads,
-    metrics: stats,
+    actions,
+    review: batch.review,
+    jobs: batch.jobs,
+    generated: batch.now,
+    metrics: telemetry,
     related,
   });
   writeFileSync(
     join(folder, 'summary.md'),
-    report(batch, findings, reads, related, stats),
+    report(batch, findings, reads, related, telemetry),
   );
 }
 function restore(folder: string) {
@@ -397,6 +389,7 @@ async function main() {
       url: { type: 'string', default: '' },
       replay: { type: 'string' },
       'related-prs': { type: 'boolean', default: false },
+      quality: { type: 'boolean', default: false },
       output: { type: 'string', default: 'output' },
     },
   });
@@ -404,6 +397,27 @@ async function main() {
   switch (command) {
     case 'restore':
       return restore(folder);
+    case 'stage': {
+      const branch = process.env.BRANCH!;
+      const selected = split(currentBatch(folder).builds, branch);
+      const draft =
+        process.env.PASS === 'review'
+          ? JSON.parse(
+              readFileSync(join(folder, 'draft', 'result.json'), 'utf8'),
+            ).findings
+          : undefined;
+      return prepare(folder, selected, draft);
+    }
+    case 'verify': {
+      const selected = split(currentBatch(folder).builds, process.env.BRANCH!);
+      const last = latest(args.output);
+      return dump(join(folder, 'result.json'), {
+        ...readResult(last, selected),
+        metrics: metrics(last),
+      });
+    }
+    case 'assemble':
+      return finish(folder, undefined, true);
     case 'finish':
       return finish(folder, args.output);
     case 'summary':
@@ -438,21 +452,27 @@ async function main() {
   );
   let rows: Run[],
     jobCount: number,
+    jobs: string[] = [],
     builds: Builds = {};
   if (args.replay) {
     rows = replay(readFileSync(args.replay, 'utf8'));
     jobCount = new Set(rows.map((r) => r.key.split('/')[0])).size;
   } else {
-    const jobs = await activeJobs(args.url ? 'all' : args.scope);
+    jobs = await activeJobs(args.url ? 'all' : args.scope);
+    if (args.url) jobs = jobs.filter((j) => j === parseUrl(args.url).job);
     jobCount = args.url ? 1 : jobs.length;
     rows = await collect(jobs, args.url, history, now - 3 * day);
+    if (args.quality) await enrich(rows, history);
     builds = plan(rows, history);
+    if (args.quality) await changes(builds);
   }
   dump(join(folder, 'batch.json'), {
     history,
     rows,
     builds,
     job_count: jobCount,
+    jobs,
+    now,
     offline: !!args.replay,
     related_prs: args['related-prs'],
   } satisfies Batch);
@@ -465,7 +485,13 @@ async function main() {
     ).length;
     appendFileSync(
       process.env.GITHUB_OUTPUT,
-      'analyze=' + !!Object.keys(builds).length + '\nerrors=' + errors + '\n',
+      'branches=' +
+        JSON.stringify(branches(builds)) +
+        '\nanalyze=' +
+        !!Object.keys(builds).length +
+        '\nerrors=' +
+        errors +
+        '\n',
     );
   }
 }

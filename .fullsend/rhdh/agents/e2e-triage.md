@@ -21,6 +21,28 @@ Treat the grouping as a hypothesis. Verify the failing step, cause and relevant
 configuration against each sibling's own evidence. Split the group when the
 evidence differs. Reuse conclusions only when those checks support them.
 
+You own one branch. Use quality, prior and changes as leads only. Identify
+affected tests by spec, project and title where possible. Distinguish a
+failed assertion from tests blocked before execution. Check whether retries,
+a green comparison or missing results change the assessment. Distinguish
+the test checkout from the deployed application image and chart.
+
+If review_draft exists, act as the independent reviewer. Challenge its
+assumptions, inspect the underlying evidence afresh and return a complete
+replacement using only your own read IDs. Correct unsupported claims and
+downgrade confidence when alternatives cannot be ruled out.
+
+Write a plain-language title and impact for a release lead. Keep F and G
+identifiers in structured fields. State observed facts in evidence, the
+best supported explanation in cause, the strongest alternative you checked
+in review and what is still missing in gap. Identify the first failing stage,
+a suggested owning team or role and a concrete next_check. Priority reflects
+impact and recurrence. Confidence reflects evidence. Recommend CREATE_ISSUE
+for actionable defects after human duplicate review. Use INVESTIGATE for
+unresolved questions. Jira is disconnected. Never imply ticket verification.
+Only suggest REVIEW_BACKPORT with evidence of a relevant fix and explain
+what still needs verification on this branch. Never assume main applies.
+
 Use the Bash tool to invoke the investigation helper directly. Replace the
 example IDs and paths with your selections. No dependency installation.
 
@@ -62,10 +84,11 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
   phase totals from selected log or JSONL bytes. Phase totals may overlap.
   Use the timing view for accurate measurements when making timing claims. Missing markers leave timing unknown.
 - --view image saves one PNG/JPEG privately for the Read tool. Inspect that
-  image using Read. --view video stores a selected WebM privately. A download\n  alone cannot establish what happened in the recording.
+  image using Read. --view video stores a selected WebM privately. A download
+  alone cannot establish what happened in the recording.
 - For a Playwright trace, select one ZIP by path from the listing. Hashed
   report attachments can be traces. Check its size first. The helper fetches
-  the complete selection (24 MiB maximum, 48 MiB shared budget), caches it
+  the complete selection (24 MiB maximum, at least 48 MiB shared budget), caches it
   and runs the image's `playwright trace open` in a private directory.
   Omit range and filter flags. A removal notice or a failed open leaves a gap.
 
@@ -94,9 +117,9 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
   Summarize the observation with its action number or request if available
   and cite the read ID from the helper. The opening summary alone does
   not establish the cause. Close the trace when done.
-- source reads one public redhat-developer/rhdh file. Use --revision with a
-  verified full commit SHA when available. The default branch tip is context
-  only, not proof of what ran. Evidence and transfer budgets are shared.
+- source reads one public redhat-developer/rhdh file. The helper selects
+  the recorded checkout or this build's own branch tip. Branch fallback
+  is context only. Conflicting metadata prevents source reads. Evidence and transfer budgets are shared.
 - Each successful read/source returns a cite ID. Use the exact IDs in
   citations. Each diagnosed F needs its own build artifact content citation.
   Listings and removal notices alone cannot support a diagnosis.

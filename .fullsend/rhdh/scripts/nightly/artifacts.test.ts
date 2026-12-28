@@ -174,6 +174,7 @@ test('source uses a full tested commit', async (t) => {
     );
     return whole('const value=42');
   });
+  b.build.revision = { sha: revision, provenance: 'prow' };
   await b.open({ ...opts, action: 'source', path: 'a/b.ts', revision });
 });
 test('image stays in private cache', async (t) => {

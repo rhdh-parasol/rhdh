@@ -1,3 +1,4 @@
+import type { Inventory, Revision } from './quality.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parse } from 'yaml';
 
@@ -16,6 +17,18 @@ export type Run = {
   start?: number;
   end?: number;
   attempts?: number;
+  inventory?: Inventory;
+  revision?: Revision;
+  notes?: {
+    title: string;
+    category: string;
+    action: string;
+    impact: string;
+    next: string;
+  }[];
+  prior?: string;
+  quality?: ReturnType<typeof import('./quality.ts').snapshot>;
+  changes?: { from: string; to: string; files: string[]; commits: number };
 };
 export type History = Record<string, Run>;
 export type Builds = Record<
@@ -76,7 +89,7 @@ async function getJson(
   }
 }
 
-async function pooled<T, R>(
+export async function pooled<T, R>(
   items: T[],
   limit: number,
   work: (item: T) => Promise<R[]>,

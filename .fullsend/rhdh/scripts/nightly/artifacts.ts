@@ -22,9 +22,10 @@ const store = 'https://storage.googleapis.com',
   bucket = 'test-platform-results-public';
 const source = 'https://raw.githubusercontent.com/redhat-developer/rhdh';
 const budget = 48 * 1024 * 1024;
+
 export const limit = 4 * 1024 * 1024;
 export const traceLimit = 24 * 1024 * 1024;
-const privatePath =
+export const privatePath =
   /(?:^|\/)(?:secrets?|kubeconfig|audit-logs?|credentials|private[-_]key)(?:[./_-]|$)|[.](?:pem|key|p12)$/i;
 const notice = 'Public file removed by Prow. No contents available.';
 export const views = ['text', 'image', 'junit', 'timing', 'trace', 'video'];
@@ -121,13 +122,18 @@ function portion(data: Buffer, span?: Span) {
 
 export class Browser {
   id: string;
-  build: { key: string; branch: string };
+  build: {
+    key: string;
+    branch: string;
+    revision?: { sha?: string; provenance: string };
+  };
   root: string;
   cache: string;
   output: string;
   fetch: (
     ...args: Parameters<typeof download>
   ) => ReturnType<typeof download> | Awaited<ReturnType<typeof download>>;
+  allowance = budget;
   reserved = 0;
   pending = 0;
   waiters = new Set<() => void>();
@@ -142,7 +148,11 @@ export class Browser {
   };
   constructor(
     id: string,
-    build: { key: string; branch: string },
+    build: {
+      key: string;
+      branch: string;
+      revision?: { sha?: string; provenance: string };
+    },
     cache: string,
     output: string,
     fetch: Browser['fetch'] = download,
@@ -176,7 +186,7 @@ export class Browser {
       (entry) => entry.isFile(),
     );
     const available =
-      budget -
+      this.allowance -
       this.reserved -
       files.reduce((n, f) => n + statSync(join(this.cache, f.name)).size, 0);
     // Wait for actual response sizes instead of rejecting a small file
@@ -275,9 +285,18 @@ export class Browser {
       (action !== 'read' || offset || tail || args.match || args.skip)
     )
       throw Error('Select one complete file from the build');
-    const ref = action === 'source' ? args.revision || this.build.branch : '';
-    if (args.revision && !/^[a-f0-9]{40}$/.test(args.revision))
-      throw Error('Use a full commit SHA');
+    const sourceRef = this.build.revision;
+    if (
+      args.revision &&
+      (action !== 'source' || args.revision !== sourceRef?.sha)
+    )
+      throw Error('Source revision must match the recorded checkout');
+    if (action === 'source' && sourceRef?.provenance === 'conflict')
+      throw Error('Conflicting source metadata');
+    const ref =
+      action === 'source' ? (sourceRef?.sha ?? this.build.branch) : '';
+    if (ref && !/^(main|release-\d+(?:\.\d+)*|[a-f0-9]{40})$/.test(ref))
+      throw Error('Invalid source reference');
     const url = ref
       ? source + '/' + encodeURIComponent(ref) + '/' + encode(path)
       : store + '/' + bucket + '/' + encode(this.root + path);
@@ -311,7 +330,17 @@ export class Browser {
       join(this.output, 'reads.jsonl'),
       JSON.stringify({ id: cite, ...record }) + '\n',
     );
-    return { cite, bytes: data.length, content };
+    return {
+      cite,
+      bytes: data.length,
+      content,
+      ...(ref
+        ? {
+            source_ref: ref,
+            provenance: sourceRef?.provenance ?? 'branch fallback',
+          }
+        : {}),
+    };
   }
   video(url: string, data: Buffer) {
     if (data.subarray(0, 4).toString('hex') !== '1a45dfa3')
@@ -443,6 +472,9 @@ export async function main(argv = process.argv.slice(2)) {
     cache,
     process.env.FULLSEND_OUTPUT_DIR ?? join(target, '..', 'inspection'),
   );
+  const failures = Object.keys(builds).filter((k) => k.startsWith('F')).length;
+  browser.allowance =
+    Math.min(96, 48 + 8 * Math.max(0, failures - 1)) * 1024 * 1024;
   const start = performance.now();
   try {
     if (action === 'overview')
