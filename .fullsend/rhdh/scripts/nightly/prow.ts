@@ -17,6 +17,8 @@ export type Run = {
   start?: number;
   end?: number;
   attempts?: number;
+  resume?: string[];
+  runtime_failures?: string[];
   inventory?: Inventory;
   revision?: Revision;
   notes?: {

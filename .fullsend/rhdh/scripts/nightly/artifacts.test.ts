@@ -457,3 +457,28 @@ test('batch media requests stay within the shared transfer budget', async (t) =>
   await b.open({ ...args, path: paths[2] });
   assert.equal(b.stats.requests, 3);
 });
+test('an earlier runtime phase failure survives later successful cleanup', () => {
+  const marker = {
+    phase: 'test',
+    provider: 'rds',
+    slot: 1,
+    event: 'failed',
+    durationMs: 307310,
+  };
+  const result = progress(
+    [
+      marker,
+      ...Array(12).fill({
+        phase: 'cleanup',
+        event: 'completed',
+        durationMs: 100,
+      }),
+    ]
+      .map((x) => '[runtime] ' + JSON.stringify(x))
+      .join('\n'),
+  );
+  assert.equal(result.failed_count, 1);
+  assert.equal(result.failed_events[0].slot, '1');
+  assert.equal(result.slot_timings[0].durationMs, '307310');
+  assert.ok(result.last_events.every((e) => e.event === 'completed'));
+});

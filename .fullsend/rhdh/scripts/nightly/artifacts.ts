@@ -55,6 +55,7 @@ export type Receipt = {
   bytes: number;
   offset: number;
   removed?: boolean;
+  phase_failures?: string[];
   selection?: string;
 };
 function digest(value: string) {
@@ -329,6 +330,25 @@ export class Browser {
       bytes: data.length,
       offset: tail ? -bytes : offset,
     };
+    if (
+      typeof content === 'object' &&
+      'runtime' in content &&
+      content.runtime?.failed_count
+    ) {
+      record.phase_failures = content.runtime.failed_events
+        .map((e) =>
+          [
+            e.timestamp,
+            e.provider,
+            e.slot ? 'slot ' + e.slot : '',
+            e.phase,
+            e.durationMs ? e.durationMs + 'ms' : '',
+          ]
+            .filter(Boolean)
+            .join(' '),
+        )
+        .filter((x) => /^[a-zA-Z0-9_.: -]{1,140}$/.test(x));
+    }
     if (content === notice) record.removed = true;
     if (args.match || args.skip)
       record.selection = digest(JSON.stringify([args.match, args.skip]));

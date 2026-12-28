@@ -32,6 +32,12 @@ assumptions, inspect the underlying evidence afresh and return a complete
 replacement using only your own read IDs. Correct unsupported claims and
 downgrade confidence when alternatives cannot be ruled out.
 
+When resume is present, pursue the previous scheduled pass's open question
+first. In timing results inspect failed_events independently of last_events.
+Cleanup can succeed after a failed test phase. Compare slot_timings across
+builds before attributing delays to specific phases. Explain whether an
+earlier failure contributed to the final job result or remains independent.
+
 A timeout, status code or failed command describes the symptom. Trace the
 sequence back to the earliest supported cause. Actively try to disprove it.
 Explore the actual artifact tree for independent evidence. When a comparison

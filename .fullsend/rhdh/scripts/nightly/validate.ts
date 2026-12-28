@@ -46,6 +46,7 @@ export type Reads = Record<
     source_ref: string;
     path?: string;
     removed?: boolean;
+    phase_failures?: string[];
   }
 >;
 export function readIndex(log: string, builds: Builds): Reads {
@@ -75,6 +76,20 @@ export function readIndex(log: string, builds: Builds): Reads {
         (ref || item.offset !== 0 || bytes === 0))
     )
       throw Error('Invalid read metadata');
+    if (
+      item.phase_failures !== undefined &&
+      (view !== 'timing' ||
+        ref ||
+        !Array.isArray(item.phase_failures) ||
+        item.phase_failures.length > 30 ||
+        item.phase_failures.some(
+          (x) =>
+            typeof x !== 'string' ||
+            !/^[a-zA-Z0-9_.: -]{1,140}$/.test(x) ||
+            sensitive.test(x),
+        ))
+    )
+      throw Error('Invalid phase markers');
     let name = relative(item.path).split('/').at(-1)!;
     if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(name) || sensitive.test(name))
       name = 'artifact';
@@ -88,6 +103,7 @@ export function readIndex(log: string, builds: Builds): Reads {
       view,
       source_ref: ref,
       removed: item.removed === true,
+      phase_failures: item.phase_failures,
     };
   }
   return index;

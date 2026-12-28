@@ -93,6 +93,7 @@ export function plan(rows: Run[], history: History) {
     const i = index++;
     const id = 'F' + (i + 1);
     builds[id] = metadata(row);
+    if (history[row.key]?.resume) builds[id].resume = history[row.key].resume;
     const past = previous(row, Object.values(history));
     if (past.length)
       builds[id].prior = past
@@ -215,6 +216,16 @@ export function checkpoint(batch: Batch, findings: Finding[]) {
         key,
         start,
         status: 'RETRY',
+        resume: findings.length
+          ? findings
+              .filter((f) =>
+                f.observations.some((id) => builds[id].key === key),
+              )
+              .map((f) =>
+                f.probe.replace(/\b[FG]\d+\b/g, 'the referenced build'),
+              )
+              .slice(0, 4)
+          : history[key]?.resume,
         attempts: (history[key]?.attempts ?? 0) + 1,
       };
     else if (terminal.has(row.status)) {
@@ -357,6 +368,12 @@ export async function finish(folder: string, output?: string, combine = false) {
     (output || combine) && findings.length && batch.related_prs
       ? await lookup(builds, findings)
       : null;
+  for (const row of rows) {
+    const failures = Object.values(reads)
+      .filter((r) => r.case.startsWith('F') && builds[r.case]?.key === row.key)
+      .flatMap((r) => r.phase_failures ?? []);
+    if (failures.length) row.runtime_failures = [...new Set(failures)];
+  }
   const state = checkpoint(batch, findings);
   if (!batch.offline) dump(join(folder, 'state.json'), state);
   const telemetry = aggregate?.metrics ?? stats;

@@ -73,9 +73,21 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
       '',
     );
   }
+  for (const row of rows)
+    if (row.runtime_failures?.length)
+      lines.push(
+        '**Runtime phase failure** — ' +
+          branch(row.key) +
+          ' · ' +
+          link(row.key) +
+          ' · ' +
+          row.runtime_failures.slice(0, 3).map(safe).join(', ') +
+          '. This marker alone does not establish a failed assertion or the cause of the job failure.',
+        '',
+      );
   if (readable) {
     lines.push(
-      '**Test results** — ' +
+      '**JUnit test results** — ' +
         count('passed') +
         ' passed · ' +
         count('failed') +

@@ -140,6 +140,7 @@ export function progress(body: string) {
       'phase',
       'event',
       'provider',
+      'slot',
       'installMethod',
       'retry',
       'durationMs',
@@ -149,7 +150,26 @@ export function progress(body: string) {
     }
     events.push(row);
   }
+  const failures = events.filter((e) => e.event === 'failed');
   return {
+    failed_count: failures.length,
+    failed_events: failures.slice(0, 30),
+    slot_timings: events
+      .filter(
+        (e) =>
+          e.slot &&
+          e.durationMs &&
+          ['deploy', 'restart', 'test'].includes(e.phase),
+      )
+      .slice(0, 80)
+      .map(({ provider, slot, phase, event, durationMs, retry }) => ({
+        provider,
+        slot,
+        phase,
+        event,
+        durationMs,
+        retry,
+      })),
     phase_totals: Object.fromEntries(
       [...phases].sort((a, b) => b[1].sum_ms - a[1].sum_ms).slice(0, 10),
     ),
