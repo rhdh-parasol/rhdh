@@ -27,6 +27,8 @@ export type Case = {
 };
 export type FailedCase = {
   source_candidates?: string[];
+  step_log?: string;
+  fixture?: string;
   id?: string;
   project: string;
   spec: string;
@@ -349,6 +351,16 @@ export async function backfill(
   );
 }
 
+type Identity = Pick<Case, 'project' | 'title' | 'spec'>;
+function sameTest(t: Identity, u: Identity) {
+  return (
+    t.project === u.project &&
+    t.title === u.title &&
+    (t.spec === u.spec ||
+      t.spec.endsWith('/' + u.spec) ||
+      u.spec.endsWith('/' + t.spec))
+  );
+}
 export function failedCases(row: Run): FailedCase[] {
   const inv = row.inventory;
   if (!inv) return [];
@@ -366,23 +378,48 @@ export function failedCases(row: Run): FailedCase[] {
         path: t.report === undefined ? undefined : inv.reports[t.report],
       });
   for (const t of inv.logFailures ?? []) {
-    const same = (u: { project: string; spec: string; title: string }) =>
-      t.project === u.project &&
-      t.title === u.title &&
-      (t.spec === u.spec ||
-        t.spec.endsWith('/' + u.spec) ||
-        u.spec.endsWith('/' + t.spec));
-    if (!inv.tests.some(same) && !cases.some(same)) cases.push(t);
+    const same = (u: Identity) => sameTest(t, u);
+    // Playwright can print a shared fixture location while JUnit names
+    // the calling spec. Only join a unique failing case in the same project.
+    const match = cases.filter(
+      (c) =>
+        c.source === 'JUnit' && c.project === t.project && c.title === t.title,
+    );
+    const junit =
+      match.find(same) ??
+      (match.length === 1 &&
+      /\/fixtures\//.test(t.spec) &&
+      !t.title.includes('[withheld]') &&
+      !inv.logFailures?.some(
+        (u) =>
+          u.project === t.project && u.title === t.title && !sameTest(t, u),
+      ) &&
+      inv.tests.filter((c) => c.project === t.project && c.title === t.title)
+        .length === 1
+        ? match[0]
+        : undefined);
+    if (junit) {
+      junit.step_log ??= t.path;
+      if (t.spec !== junit.spec) junit.fixture = t.spec;
+      if (t.signal && t.signal !== 'No matching log history')
+        junit.signal = t.signal;
+    } else if (!inv.tests.some(same) && !cases.some(same)) cases.push(t);
   }
   return cases;
 }
 // Probe the same step in earlier builds, never infer a test pass from job status.
 export async function logHistory(row: Run, prior: Run[], get = fetchBytes) {
-  const failures = failedCases(row).filter(
-    (t) => t.source === 'Playwright log' && t.path && t.path !== '[withheld]',
+  const failures = (row.inventory?.logFailures ?? []).filter(
+    (t) => t.path && t.path !== '[withheld]',
   );
   if (!failures.length) return;
-  const paths = [...new Set(failures.map((t) => t.path!))].slice(0, 2);
+  const paths = [
+    ...new Set(
+      failures
+        .filter((t, i) => failures.findIndex((u) => sameTest(t, u)) === i)
+        .map((t) => t.path!),
+    ),
+  ].slice(0, 2);
   const history = previous(row, prior).slice(0, 5);
   const identity = (t: Pick<FailedCase, 'spec' | 'title' | 'project'>) =>
     JSON.stringify([t.project, t.spec, t.title]);
@@ -483,7 +520,12 @@ export async function collectLogFailures(row: Run, get = fetchBytes) {
         remaining -= data.length;
         scanned++;
         for (const t of playwrightFailures(data.toString()))
-          if (inv.logFailures.length >= 500) partial = true;
+          if (t.status === 'retried') {
+            // Playwright's JUnit reporter can fold multiple attempts into a pass.
+            const matches = inv.tests.filter((u) => sameTest(t, u));
+            if (matches.length === 1 && matches[0].status === 'passed')
+              matches[0].status = 'retried';
+          } else if (inv.logFailures.length >= 500) partial = true;
           else if (t.status === 'failed')
             inv.logFailures.push({
               ...t,

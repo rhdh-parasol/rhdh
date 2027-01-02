@@ -186,3 +186,54 @@ test('small logs beyond the first four remain searchable', async () => {
   assert.equal(failedCases(r)[0].title, 'failure');
   assert.equal(r.inventory!.logScan, 'scanned');
 });
+
+test('a failed attempt followed by a retry in both logs upgrades a single JUnit pass without double counting', async () => {
+  const { collectLogFailures, failedCases } = await import('./quality.ts');
+  const r = build('main', 1, false);
+  const log =
+    '✘ 1 [chrome] › playwright/e2e/foo.spec.ts:1:2 › test (1s)\n✓ 2 [chrome] › playwright/e2e/foo.spec.ts:1:2 › test (retry #1) (1s)';
+  await collectLogFailures(r, async (url) =>
+    url.includes('/storage/v1/')
+      ? Buffer.from(
+          JSON.stringify({
+            items: ['', 'nested/'].map((step) => ({
+              name: 'logs/' + r.key + '/' + step + 'build-log.txt',
+              size: '230',
+            })),
+          }),
+        )
+      : Buffer.from(log),
+  );
+  assert.deepEqual(
+    r.inventory!.tests.map((t) => t.status),
+    ['retried'],
+  );
+  assert.equal(failedCases(r).length, 0);
+});
+
+test('a fixture line and the JUnit caller share one assessment only for an unambiguous title', async () => {
+  const { failedCases } = await import('./quality.ts');
+  const r = build(release, 1);
+  r.inventory!.logFailures = [
+    {
+      spec: 'playwright/support/fixtures/external-XXXXXXXX-tests.ts',
+      title: 'test',
+      project: 'chrome',
+      source: 'Playwright log',
+      path: 'step.log',
+      status: 'failed',
+      signal: 'Recurring',
+    },
+  ];
+  const cases = failedCases(r);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].source, 'JUnit');
+  assert.equal(cases[0].step_log, 'step.log');
+  assert.equal(cases[0].signal, 'Recurring');
+  r.inventory!.tests.push({
+    ...r.inventory!.tests[0],
+    spec: 'other.spec.ts',
+    id: 'other',
+  });
+  assert.equal(failedCases(r).length, 3);
+});

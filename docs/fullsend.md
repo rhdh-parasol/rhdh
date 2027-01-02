@@ -233,12 +233,14 @@ suspected or unknown. A failed build can contain independent test failures.
 For each selected failure the collector also looks for Playwright console
 results in up to 12 build logs, up to 2 MiB each and 8 MiB total. The helper can still
 inspect other files. Matching JUnit records take precedence over console
-lines. A later passing retry in the same log supersedes a failed attempt.
+lines. A shared fixture location can match a unique failing spec with the
+same project and full title. A later passing retry in the same log supersedes
+a failed attempt and marks a matching JUnit pass as retried.
 Missing or partial logs and other reporter formats limit coverage.
 The first five assessments per build stay visible. Expand the rest in
 the report or use report.json for the complete indexed inventory.
 
-For log-only failures the collector checks up to two matching log paths
+For failures observed in logs the collector checks up to two matching log paths
 in the five most recent earlier builds of the same job within 15 days.
 A missing test provides no observation. Text searches use up to 4 MiB
 by default with `--match`. Use `--context 3` for surrounding lines and

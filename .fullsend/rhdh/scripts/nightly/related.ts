@@ -43,7 +43,13 @@ export async function sourceHints(build: Builds[string], read = github) {
   const ref = build.revision?.sha ?? build.branch;
   const dirs = new Map<string, string[]>();
   for (const t of Object.values(build.failed_tests ?? {})) {
-    const spec = t.spec.replace(/^e2e-tests\//, '');
+    const location = t.fixture ?? t.spec;
+    const spec =
+      t.source === 'JUnit' &&
+      !location.startsWith('playwright/') &&
+      !location.startsWith('e2e-tests/')
+        ? 'playwright/e2e/' + location
+        : location.replace(/^e2e-tests\//, '');
     if (
       !/^playwright\/(?:[\w.-]+\/)*[\w.-]+\.[jt]sx?$/.test(spec) ||
       spec.includes('..')
