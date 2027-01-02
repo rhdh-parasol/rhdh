@@ -23,6 +23,8 @@ agents:
     # (.github/workflows/fullsend-cve-schedule.yml → matrix cells).
     - name: cve-bump
       source: rhdh/harness/cve-bump.yaml
+    - name: e2e-triage
+      source: rhdh/harness/e2e-triage.yaml
 allowed_remote_resources:
     - https://raw.githubusercontent.com/fullsend-ai/fullsend/
     - https://raw.githubusercontent.com/fullsend-ai/agents/
