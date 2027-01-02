@@ -39,6 +39,7 @@ export const views = ['text', 'image', 'junit', 'timing', 'trace', 'video'];
 export type Selection = {
   view: string;
   match: string;
+  context?: number;
   skip: number;
   tail: boolean;
   path: string;
@@ -285,7 +286,11 @@ export class Browser {
       bytes <= 0 ||
       bytes > limit ||
       offset < 0 ||
-      args.skip < 0
+      args.skip < 0 ||
+      !Number.isInteger(args.context ?? 0) ||
+      (args.context ?? 0) < 0 ||
+      (args.context ?? 0) > 10 ||
+      (args.context && (!args.match || view !== 'text'))
     )
       throw Error('Invalid view or range');
     if (
@@ -351,7 +356,9 @@ export class Browser {
     }
     if (content === notice) record.removed = true;
     if (args.match || args.skip)
-      record.selection = digest(JSON.stringify([args.match, args.skip]));
+      record.selection = digest(
+        JSON.stringify([args.match, args.skip, args.context ?? 0]),
+      );
     const cite = receiptId(record);
     appendFileSync(
       join(this.output, 'reads.jsonl'),
@@ -433,17 +440,41 @@ export class Browser {
     }
     if (args.view === 'timing')
       return { timeline: timeline(body), runtime: progress(body) };
-    const lines: [number, string][] = [];
+    const matches: number[] = [];
     const term = args.match.toLowerCase();
     const raw = body.replace(ansi, '').split(/\r?\n/);
     if (raw.at(-1) === '') raw.pop();
     for (const [index, line] of raw.entries())
-      if (line.toLowerCase().includes(term))
-        lines.push([index + 1, clean(line)]);
-    if (args.tail) lines.reverse();
+      if (line.toLowerCase().includes(term)) matches.push(index);
+    if (args.tail) matches.reverse();
+    const radius = args.context ?? 0;
+    const size = Math.floor(60 / (1 + 2 * radius));
+    const page = matches.slice(args.skip, args.skip + size);
+    const selected = new Set<number>();
+    for (const i of page)
+      for (
+        let j = Math.max(0, i - radius);
+        j <= Math.min(raw.length - 1, i + radius);
+        j++
+      )
+        selected.add(j);
+    const full = data.length === args.bytes;
+    const partial = full || (!args.tail && args.offset > 0);
     return {
-      matching_lines: lines.length,
-      lines: lines.slice(args.skip, args.skip + 60),
+      scope: partial ? 'window only, absence is inconclusive' : 'complete file',
+      ...(args.tail ? { tail_bytes: data.length } : { offset: args.offset }),
+      ...(full && !args.tail ? { next_offset: args.offset + data.length } : {}),
+      ...(full && args.tail
+        ? { hint: 'Scan forward from offset 0 for earlier lines' }
+        : {}),
+      matching_lines: matches.length,
+      ...(args.skip + size < matches.length
+        ? { next_skip: args.skip + size }
+        : {}),
+      ...(radius ? { matched_line_numbers: page.map((i) => i + 1) } : {}),
+      lines: [...selected]
+        .sort((a, b) => (args.tail && !radius ? b - a : a - b))
+        .map((i) => [i + 1, clean(raw[i])]),
     };
   }
 }
@@ -573,6 +604,7 @@ export async function main(argv = process.argv.slice(2)) {
       match: { type: 'string', default: '' },
       page: { type: 'string', default: '1' },
       skip: { type: 'string', default: '0' },
+      context: { type: 'string', default: '0' },
       bytes: { type: 'string' },
       offset: { type: 'string' },
       tail: { type: 'boolean', default: false },
@@ -646,7 +678,8 @@ export async function main(argv = process.argv.slice(2)) {
       action,
       skip,
       offset: Number(v.offset ?? 0),
-      bytes: Number(v.bytes ?? (v.view === 'text' ? 64000 : limit)),
+      context: Number(v.context),
+      bytes: Number(v.bytes ?? (v.view === 'text' && !v.match ? 64000 : limit)),
     };
     if (extra.length) return await browser.batch([path, ...extra], args);
     return await browser.open(args);

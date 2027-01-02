@@ -777,6 +777,7 @@ test('10, 5 and 2 failed tests require 17 unique same-build assessments and all 
     };
     return {
       ...finding,
+      source_gap: 'Fixture path was unavailable in the tested checkout',
       category: ['test_fix', 'product_bug', 'unknown'][i],
       observations: [id],
       citations: [citation],
@@ -833,4 +834,55 @@ test('10, 5 and 2 failed tests require 17 unique same-build assessments and all 
     for (const f of findings)
       for (const item of f.tests) assert.ok(md.includes(item.why));
   }
+});
+
+test('test findings must account for source and passing comparison, with safe correction messages', async () => {
+  const { feedback } = await import('./validate.ts');
+  const id = finding.citations[0],
+    source = 'F1-111111111112',
+    green = 'G1-111111111113';
+  const test = {
+    ref: 'F1-T1',
+    why: 'The expected page never appeared',
+    citation: id,
+  };
+  const b = {
+    F1: {
+      ...builds.F1,
+      last_green: 'G1',
+      failed_tests: {
+        'F1-T1': {
+          project: 'test',
+          spec: 'a.spec.ts',
+          title: 'renders',
+          status: 'failed' as const,
+          source: 'JUnit' as const,
+        },
+      },
+    },
+    G1: { ...builds.F1, status: 'SUCCESS' },
+  };
+  const evidence = {
+    ...reads,
+    [source]: { ...reads[id], source_ref: 'main' },
+    [green]: { ...reads[id], case: 'G1' },
+  };
+  const check = (extra: string[]) =>
+    validate(
+      { findings: [{ ...finding, tests: [test], citations: [id, ...extra] }] },
+      b,
+      evidence,
+    );
+  assert.throws(() => check([]), /source_gap/);
+  assert.throws(() => check([source]), /comparison_gap/);
+  assert.equal(check([source, green]).length, 1);
+  assert.doesNotMatch(
+    feedback(new SyntaxError('unexpected private data')),
+    /private data/,
+  );
+  assert.throws(
+    () =>
+      validate({ findings: [{ ...finding, confidence: 'invalid' }] }, b, reads),
+    /findings\/0\/confidence/,
+  );
 });

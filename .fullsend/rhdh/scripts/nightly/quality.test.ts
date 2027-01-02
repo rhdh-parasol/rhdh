@@ -115,3 +115,74 @@ test('Playwright failures survive missing XML without double counting or ignorin
     'retried',
   );
 });
+
+test('masked fixture lookup stays on the release and log history counts individual results once per prior build', async () => {
+  const { logHistory, failedCases } = await import('./quality.ts');
+  const { sourceHints } = await import('./related.ts');
+  const r = build(release, 5);
+  const test = {
+    project: 'runtime',
+    spec: 'playwright/fixtures/db-XXXXXXXX.ts',
+    title: 'retains data',
+    status: 'failed',
+    source: 'Playwright log',
+    path: 'steps/build-log.txt',
+  } as const;
+  r.inventory!.tests = [];
+  r.inventory!.logFailures = [{ ...test }, { ...test, path: 'build-log.txt' }];
+  const calls: string[] = [];
+  await logHistory(
+    r,
+    [build('main', 1), build(release, 2), build(release, 3), build(release, 6)],
+    async (url) => {
+      calls.push(url);
+      return Buffer.from(
+        (calls.length === 1 ? '✘' : '✓') +
+          ' 1 [runtime] › ' +
+          test.spec +
+          ':1:2 › retains data (5s)',
+      );
+    },
+  );
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls.every(
+      (u) => u.includes(release) && u.endsWith('/steps/build-log.txt'),
+    ),
+  );
+  assert.equal(failedCases(r).length, 1);
+  assert.match(failedCases(r)[0].signal!, /Intermittent.*1\/2/);
+  const b = plan([r], {}).F1;
+  await sourceHints(b, async (path) => {
+    assert.ok(path.endsWith('?ref=' + release));
+    return [
+      { type: 'file', path: 'e2e-tests/playwright/fixtures/db-postgres.ts' },
+    ];
+  });
+  assert.deepEqual(b.failed_tests!['F1-T1'].source_candidates, [
+    'e2e-tests/playwright/fixtures/db-postgres.ts',
+  ]);
+});
+test('small logs beyond the first four remain searchable', async () => {
+  const { collectLogFailures, failedCases } = await import('./quality.ts');
+  const r = build('main', 1);
+  r.inventory!.tests = [];
+  await collectLogFailures(r, async (url) =>
+    url.includes('/storage/v1/')
+      ? Buffer.from(
+          JSON.stringify({
+            items: Array.from({ length: 6 }, (_, i) => ({
+              name: 'logs/' + r.key + '/step' + i + '/build-log.txt',
+              size: '220',
+            })),
+          }),
+        )
+      : Buffer.from(
+          url.endsWith('step5/build-log.txt')
+            ? '✘ 1 [runtime] › foo.spec.ts:1:2 › failure (1s)'
+            : 'passed',
+        ),
+  );
+  assert.equal(failedCases(r)[0].title, 'failure');
+  assert.equal(r.inventory!.logScan, 'scanned');
+});

@@ -482,3 +482,34 @@ test('an earlier runtime phase failure survives later successful cleanup', () =>
   assert.equal(result.slot_timings[0].durationMs, '307310');
   assert.ok(result.last_events.every((e) => e.event === 'completed'));
 });
+
+test('text searches distinguish partial windows, context and paging', async (t) => {
+  const b = browser(t, () =>
+    whole('first\nmatch\nlast\n' + 'match\n'.repeat(85)),
+  );
+  const args = { ...opts, match: 'MATCH', context: 1 };
+  const part = await b.open({ ...args, bytes: 5 });
+  assert.match(JSON.stringify(part.content), /inconclusive/);
+  assert.equal((part.content as { next_offset: number }).next_offset, 5);
+  const all = (await b.open(args)).content as {
+    next_skip: number;
+    matching_lines: number;
+    lines: unknown[];
+    scope: string;
+  };
+  assert.equal(all.next_skip, 20);
+  assert.equal(all.matching_lines, 86);
+  assert.deepEqual(all.lines.slice(0, 3), [
+    [1, 'first'],
+    [2, 'match'],
+    [3, 'last'],
+  ]);
+  assert.equal(all.scope, 'complete file');
+  const more = await b.open({ ...args, skip: all.next_skip });
+  assert.equal(
+    (more.content as { matched_line_numbers: number[] })
+      .matched_line_numbers[0],
+    23,
+  );
+  await assert.rejects(b.open({ ...args, context: 11 }));
+});

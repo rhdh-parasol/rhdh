@@ -218,19 +218,31 @@ Intermediate plans and branch results expire after one day. Reports expire after
 
 ### Individual test diagnoses
 
-The report starts with failed and interrupted tests grouped by build.
+The report combines observed JUnit counts with additional Playwright
+failures. Each branch groups individual test assessments and job actions.
+For each test finding, cite relevant source for the affected build and
+an artifact from its previous passing build when available. Document
+unavailable evidence in source_gap or comparison_gap. A source candidate
+is a path hint only. Branch fallback cannot prove the tested revision.
+Fullsend can correct validation errors over up to three iterations.
 Each indexed case must have one explanation and a citation from its own
 report or log. Tests can share a diagnosis when evidence supports the same
 cause, confidence and remedy. An unconfirmed explanation is labeled as
 suspected or unknown. A failed build can contain independent test failures.
 
 For each selected failure the collector also looks for Playwright console
-results in up to four build logs, up to 2 MiB each. The helper can still
+results in up to 12 build logs, up to 2 MiB each and 8 MiB total. The helper can still
 inspect other files. Matching JUnit records take precedence over console
 lines. A later passing retry in the same log supersedes a failed attempt.
 Missing or partial logs and other reporter formats limit coverage.
 The first five assessments per build stay visible. Expand the rest in
 the report or use report.json for the complete indexed inventory.
+
+For log-only failures the collector checks up to two matching log paths
+in the five most recent earlier builds of the same job within 15 days.
+A missing test provides no observation. Text searches use up to 4 MiB
+by default with `--match`. Use `--context 3` for surrounding lines and
+follow next_skip before next_offset. Partial windows cannot prove absence.
 
 ### Spec history and maintenance
 

@@ -97,11 +97,16 @@ function testReport(rows: Run[]) {
       ' found only in Playwright logs.',
     '',
   );
+  return lines;
+}
+function branchTests(rows: Run[]) {
+  const lines: string[] = [];
+  const groups = rows
+    .map((row) => ({ row, cases: failedCases(row) }))
+    .filter((g) => g.cases.length);
   for (const { row, cases } of groups) {
     const evidence = row.test_assessments ?? [];
     const heading =
-      branch(row.key) +
-      ' · ' +
       label(row.key) +
       ' · ' +
       cases.filter((t) => t.status === 'failed').length +
@@ -153,7 +158,7 @@ function testReport(rows: Run[]) {
           test.status +
           ' · ' +
           location +
-          (test.signal ? ' · ' + safe(test.signal) : '') +
+          (test.signal ? ' · ' + safe(test.signal) : ' · No matching history') +
           ' | ' +
           verdict +
           ' | ' +
@@ -190,6 +195,44 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
     (r) => r.inventory?.coverage === 'partial' && r.inventory.tests.length,
   ).length;
   const lines: string[] = [];
+  const decisions = findings.filter((f) => f.action === 'CREATE_ISSUE');
+  if (findings.length)
+    lines.push(
+      '**Triage decision** — ' +
+        decisions.length +
+        ' proposed new issues · ' +
+        findings.filter((f) => f.resolution === 'continue').length +
+        ' investigations still open · ' +
+        findings.filter((f) => f.resolution === 'blocked').length +
+        ' blocked by missing evidence. Jira has not been checked or updated.',
+      '',
+    );
+  const limited = rows.filter(
+    (r) => r.inventory?.logScan && r.inventory.logScan !== 'scanned',
+  ).length;
+  const known = rows.flatMap(failedCases);
+  if (readable || known.length)
+    lines.push(
+      '**Observed tests** — ' +
+        count('passed') +
+        ' passed · ' +
+        known.filter((t) => t.status === 'failed').length +
+        ' failed · ' +
+        count('retried') +
+        ' passed after retry · ' +
+        count('skipped') +
+        ' skipped · ' +
+        known.filter((t) => t.status === 'interrupted').length +
+        ' interrupted.',
+      '',
+    );
+  if (limited)
+    lines.push(
+      '> Log checks were incomplete for ' +
+        limited +
+        ' builds. Additional failures may be missing.',
+      '',
+    );
   lines.push(...testReport(rows));
   if (findings.length) {
     const stages = new Map<string, Set<string>>();
@@ -222,33 +265,18 @@ function overview(batch: Batch, rows: Run[], findings: Finding[]) {
           '. This marker alone does not establish a failed assertion or the cause of the job failure.',
         '',
       );
-  if (readable) {
+  if (readable && (missing || partial || completed.failed))
     lines.push(
-      '**JUnit files only** — ' +
-        count('passed') +
-        ' passed · ' +
-        count('failed') +
-        ' failed · ' +
-        count('retried') +
-        ' passed after retry · ' +
-        count('skipped') +
-        ' skipped · ' +
-        count('interrupted') +
-        ' interrupted.',
+      '> ' +
+        readable +
+        ' of ' +
+        (completed.failed + completed.passed) +
+        ' completed builds published readable test cases in JUnit. ' +
+        (partial ? partial + ' scans were partial. ' : '') +
+        'Totals include additional Playwright failures when no matching JUnit case exists.',
       '',
     );
-    if (missing || partial || completed.failed)
-      lines.push(
-        '> ' +
-          readable +
-          ' of ' +
-          (completed.failed + completed.passed) +
-          ' completed builds reported test cases. ' +
-          (partial ? partial + ' scans were partial. ' : '') +
-          'Reported results may exclude tests that never finished.',
-        '',
-      );
-  } else if (completed.failed + completed.passed)
+  else if (!readable && !known.length && completed.failed + completed.passed)
     lines.push(
       '**Test results unavailable** — No readable test cases in this selection.',
       '',
@@ -358,8 +386,10 @@ function attention(rows: Run[]) {
     '### Test quality',
     '',
     tests.length +
+      rows.flatMap(failedCases).filter((t) => t.source === 'Playwright log')
+        .length +
       ' reported test executions · ' +
-      count('failed') +
+      rows.flatMap(failedCases).filter((t) => t.status === 'failed').length +
       ' failed · ' +
       count('retried') +
       ' passed after explicit retry · ' +
@@ -462,95 +492,6 @@ export function report(
     lines.push(
       '**No validated analysis.** These failures remain eligible for investigation.',
     );
-  if (sorted.length) {
-    lines.push(
-      '## Recommended actions',
-      '',
-      '| Priority | Branch | Affected job | Suggested owner | Next step |',
-      '|---|---|---|---|---|',
-    );
-    const groups = Map.groupBy(sorted, (f) =>
-      JSON.stringify([
-        owner(f),
-        f.priority,
-        f.owner,
-        f.action,
-        f.headline ?? f.title,
-        f.stage,
-        f.category,
-        f.first_step ?? f.next_check,
-      ]),
-    );
-    for (const group of groups.values()) {
-      const f = group[0];
-      const links = [...new Set(group.flatMap((x) => x.observations))]
-        .map((id) => {
-          const key = builds[id].key;
-          return '[' + label(key) + '](' + prow + key + ')';
-        })
-        .join(', ');
-      lines.push(
-        '| ' +
-          f.priority +
-          ' | ' +
-          owner(f) +
-          ' | ' +
-          links +
-          ' | ' +
-          safe(f.owner) +
-          ' | **' +
-          f.action.replaceAll('_', ' ').toLowerCase() +
-          '** — ' +
-          safe(f.first_step ?? f.next_check) +
-          ' |',
-      );
-    }
-    lines.push(
-      '',
-      sorted.filter((f) => f.action === 'CREATE_ISSUE').length +
-        ' proposed new issues. Jira has not been checked or updated.',
-      '',
-    );
-  }
-  const alerts = rows
-    .flatMap((r) =>
-      (r.inventory?.tests ?? [])
-        .filter(
-          (t) =>
-            t.signal || ['failed', 'interrupted', 'retried'].includes(t.status),
-        )
-        .map((t) => ({ r, t })),
-    )
-    .sort(
-      (a, b) =>
-        Number(b.t.status === 'failed') - Number(a.t.status === 'failed'),
-    );
-  if (alerts.length) {
-    lines.push(
-      '## Other test changes',
-      '',
-      '| Branch | Spec and test | Observation | Build |',
-      '|---|---|---|---|',
-    );
-    for (const { r, t } of alerts.slice(0, 10))
-      lines.push(
-        '| ' +
-          branch(r.key) +
-          ' | ' +
-          safe(t.spec) +
-          ' · ' +
-          safe(t.title) +
-          ' | ' +
-          t.status +
-          ' · ' +
-          (t.signal ?? 'Review') +
-          ' | ' +
-          link(r.key) +
-          ' |',
-      );
-    if (alerts.length > 10)
-      lines.push('', 'More observations in the branch details.');
-  }
   const history = {
     ...batch.history,
     ...batch.comparisons,
@@ -573,6 +514,54 @@ export function report(
     );
   lines.push('', '## Investigation details');
   for (const [b, group] of Map.groupBy(rows, (r) => branch(r.key))) {
+    const jobsOnly = sorted.filter((f) => owner(f) === b && !f.tests.length);
+    lines.push('', '## ' + b, '', ...branchTests(group));
+    if (jobsOnly.length) {
+      lines.push(
+        '### Job actions',
+        '',
+        '| Priority | Impact | Affected job | Suggested owner | Next step |',
+        '|---|---|---|---|---|',
+      );
+      const groups = Map.groupBy(jobsOnly, (f) =>
+        JSON.stringify([
+          owner(f),
+          f.priority,
+          f.owner,
+          f.action,
+          f.headline ?? f.title,
+          f.stage,
+          f.category,
+          f.first_step ?? f.next_check,
+        ]),
+      );
+      for (const group of groups.values()) {
+        const f = group[0];
+        const links = [...new Set(group.flatMap((x) => x.observations))]
+          .map((id) => {
+            const key = builds[id].key;
+            return '[' + label(key) + '](' + prow + key + ')';
+          })
+          .join(', ');
+        lines.push(
+          '| ' +
+            f.priority +
+            ' | ' +
+            safe(f.headline ?? f.title) +
+            ' | ' +
+            links +
+            ' | ' +
+            safe(f.owner) +
+            ' | **' +
+            f.action.replaceAll('_', ' ').toLowerCase() +
+            '** — ' +
+            safe(f.first_step ?? f.next_check) +
+            ' |',
+        );
+      }
+      lines.push('');
+    }
+
     lines.push(
       '',
       '<details><summary>' +
@@ -661,7 +650,14 @@ export function report(
         const filename =
           item.path && !item.removed
             ? '[' + safe(item.name) + '](' + url + item.path + ')'
-            : safe(item.name);
+            : !item.removed && !item.source_ref
+              ? '[' +
+                safe(item.name) +
+                ' · build artifacts](' +
+                prow +
+                r.key +
+                ')'
+              : safe(item.name);
         return (
           '- ' +
           label(r.key) +
@@ -682,6 +678,12 @@ export function report(
             ? []
             : ['Remaining uncertainty — ' + safe(f.gap)]),
           '',
+          ...(f.source_gap
+            ? ['Source lookup — ' + safe(f.source_gap), '']
+            : []),
+          ...(f.comparison_gap
+            ? ['Comparison — ' + safe(f.comparison_gap), '']
+            : []),
           'Alternative considered — ' + safe(f.review),
           '',
           ...affected.map(
@@ -831,7 +833,17 @@ function maintenance(
     );
   if (Object.values(batch.review ?? {}).some((s) => s.includes('unavailable')))
     notes.add('A Fullsend pass was unavailable. Check the failed branch job.');
-  for (const note of agentNotes) notes.add(safe(note));
+  for (const note of agentNotes) {
+    const message = note.replace(/^(main|release-[\d.]+) · /, '');
+    if (
+      /(?:--match|log match|match search)/i.test(message) &&
+      /(?:window|offset|byte range|limited)/i.test(message)
+    )
+      notes.add(
+        'Log searches covered a partial window. Check offsets and pagination.',
+      );
+    else notes.add(safe(message));
+  }
   return [
     '',
     '## Agent improvement notes',
@@ -877,7 +889,7 @@ export function daily(
     '',
   );
   for (const [b, group] of Map.groupBy(rows, (r) => branch(r.key))) {
-    lines.push('## ' + b, '');
+    lines.push('## ' + b, '', ...branchTests(group));
     const past = Object.values(state).filter(
       (r) =>
         branch(r.key) === b &&

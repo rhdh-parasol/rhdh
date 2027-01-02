@@ -26,6 +26,7 @@ export type Case = {
   report?: number;
 };
 export type FailedCase = {
+  source_candidates?: string[];
   id?: string;
   project: string;
   spec: string;
@@ -336,6 +337,11 @@ export async function backfill(
         quality: snapshot(good),
       };
     }
+    for (const [, b] of group) {
+      const row = index[b.key];
+      if (row?.inventory?.logFailures?.length)
+        await logHistory(row, Object.values(index));
+    }
     return [];
   });
   return Object.fromEntries(
@@ -370,6 +376,59 @@ export function failedCases(row: Run): FailedCase[] {
   }
   return cases;
 }
+// Probe the same step in earlier builds, never infer a test pass from job status.
+export async function logHistory(row: Run, prior: Run[], get = fetchBytes) {
+  const failures = failedCases(row).filter(
+    (t) => t.source === 'Playwright log' && t.path && t.path !== '[withheld]',
+  );
+  if (!failures.length) return;
+  const paths = [...new Set(failures.map((t) => t.path!))].slice(0, 2);
+  const history = previous(row, prior).slice(0, 5);
+  const identity = (t: Pick<FailedCase, 'spec' | 'title' | 'project'>) =>
+    JSON.stringify([t.project, t.spec, t.title]);
+  const observed = new Map<string, Map<string, string>>();
+  await pooled(history, 2, async (past) => {
+    const statuses = new Map<string, string>();
+    observed.set(past.key, statuses);
+    for (const path of paths) {
+      try {
+        const data = await get(
+          storage +
+            '/' +
+            bucket +
+            '/logs/' +
+            past.key +
+            '/' +
+            relative(path).split('/').map(encodeURIComponent).join('/'),
+          max,
+        );
+        for (const test of playwrightFailures(data.toString(), true))
+          statuses.set(identity(test), test.status);
+      } catch {
+        /* Missing or oversized logs provide no observation. */
+      }
+    }
+    return [];
+  });
+  for (const t of failures) {
+    const results = history
+      .map((r) => observed.get(r.key)?.get(identity(t)))
+      .filter(Boolean);
+    const failed = results.filter((s) => s === 'failed').length;
+    t.signal = !results.length
+      ? 'No matching log history'
+      : (failed === results.length
+          ? 'Recurring'
+          : failed
+            ? 'Intermittent'
+            : 'Previously passed') +
+        ' · ' +
+        failed +
+        '/' +
+        results.length +
+        ' prior matches failed in 15 days';
+  }
+}
 export async function collectLogFailures(row: Run, get = fetchBytes) {
   const inv = row.inventory;
   if (!inv) return;
@@ -399,11 +458,18 @@ export async function collectLogFailures(row: Run, get = fetchBytes) {
     logs.sort(
       (a, b) => rank(a.path) - rank(b.path) || (b.bytes ?? 0) - (a.bytes ?? 0),
     );
-    const selected = logs.slice(0, 4);
+    // Keep the existing 8 MiB budget, but allow small step logs to use
+    // spare capacity. Leave a visible gap if any candidates were skipped.
+    const selected = logs.slice(0, 12);
+    let remaining = 4 * max;
     let partial =
       !!list.next_skip || list.more_pages || logs.length > selected.length;
     let scanned = 0;
-    for (const { path } of selected) {
+    for (const { path, bytes } of selected) {
+      if (!bytes || bytes > Math.min(max, remaining)) {
+        partial = true;
+        continue;
+      }
       try {
         const data = await get(
           storage +
@@ -412,8 +478,9 @@ export async function collectLogFailures(row: Run, get = fetchBytes) {
             '/' +
             root +
             relative(path).split('/').map(encodeURIComponent).join('/'),
-          max,
+          Math.min(max, remaining),
         );
+        remaining -= data.length;
         scanned++;
         for (const t of playwrightFailures(data.toString()))
           if (inv.logFailures.length >= 500) partial = true;

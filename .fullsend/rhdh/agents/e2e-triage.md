@@ -31,6 +31,18 @@ trace actions, comparison history and branch source where they can resolve
 the cause. A build status file cannot explain a test. Issue fresh citations
 even when reviewing an earlier assessment.
 
+For every build with indexed test failures, include a relevant source citation
+from that F and, if last_green exists, a substantive artifact citation from
+that G in each applicable finding. Look up the spec, fixture or its harness
+in the tested checkout. Use source_candidates as hints for masked names and verify them against the test title or imports.
+Compare the same scenario, phase and timing where available. Use history with
+a spec and test title to check recurrence. Explain what the comparisons show
+in evidence. If a lookup fails, use optional source_gap or comparison_gap on
+the finding to name the attempted lookup and specific blocker. Omit unused
+gap fields. A branch fallback is context only. Never infer a specific failed
+assertion from a similar timeout alone. Before recommending a file, verify
+that it exists and inspect it. If absent, identify what to capture on rerun.
+
 For each test explain in why what was expected, what actually happened and
 the evidence for the cause. If unresolved, identify the last verified step,
 the missing fact and the discriminating check. Use category for the cause:
@@ -142,8 +154,11 @@ node "$FULLSEND_TARGET_REPO_DIR/artifacts.ts" source F1 'path/in/rhdh'
 - read accepts one to four distinct paths from one build with shared options.
   Independent downloads run concurrently. Use one batch for related reads.
   A failed selection leaves other results available. Use --match for
-  a literal substring, --bytes for length (64000 for text, up to 4194304
-  for other ranged views),
+  a literal substring and --context 3 for adjacent lines. Text reads default
+  to 64000 bytes, or 4194304 with --match. Use --bytes for length,
+  follow next_skip within the current window, then next_offset with
+  --skip 0. Overlap byte windows for matches across boundaries. A window
+  cannot prove absence. Line numbers are local to that window. Use
   --offset for a byte start, --tail for newest lines first, --skip to page
   through results. Listings show stored size. Logs can be much larger
   when decompressed, so avoid assuming a byte range covers the whole file.

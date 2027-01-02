@@ -255,14 +255,14 @@ export function junit(xml: string, path: string) {
   return cases;
 }
 
-export function playwrightFailures(log: string) {
+export function playwrightFailures(log: string, includePasses = false) {
   const attempts = new Map<
     string,
     {
       project: string;
       spec: string;
       title: string;
-      status: 'failed' | 'retried';
+      status: 'failed' | 'retried' | 'passed';
     }
   >();
   for (const line of log.split('\n')) {
@@ -282,6 +282,8 @@ export function playwrightFailures(log: string) {
     if ('✘×'.includes(m[1]))
       attempts.set(key, { project, spec, title, status: 'failed' });
     else if (attempts.has(key)) attempts.get(key)!.status = 'retried';
+    else if (includePasses)
+      attempts.set(key, { project, spec, title, status: 'passed' });
   }
   return [...attempts.values()];
 }

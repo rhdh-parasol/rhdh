@@ -36,8 +36,60 @@ async function* candidates() {
   )) as Pull[];
   yield* recent.filter((p) => p.merged_at);
 }
+// Prow masks parts of some fixture filenames. Offer public repository paths
+// as candidates only. Fullsend still has to read and verify the source.
+export async function sourceHints(build: Builds[string], read = github) {
+  if (build.revision?.provenance === 'conflict') return;
+  const ref = build.revision?.sha ?? build.branch;
+  const dirs = new Map<string, string[]>();
+  for (const t of Object.values(build.failed_tests ?? {})) {
+    const spec = t.spec.replace(/^e2e-tests\//, '');
+    if (
+      !/^playwright\/(?:[\w.-]+\/)*[\w.-]+\.[jt]sx?$/.test(spec) ||
+      spec.includes('..')
+    )
+      continue;
+    const path = 'e2e-tests/' + spec;
+    if (!/X{4,}/.test(spec)) {
+      t.source_candidates = [path];
+      continue;
+    }
+    const dir = path.slice(0, path.lastIndexOf('/'));
+    if (!dirs.has(dir)) {
+      if (dirs.size >= 4) continue;
+      dirs.set(dir, []);
+      try {
+        const files = (await read(
+          repo + '/contents/' + dir + '?ref=' + encodeURIComponent(ref),
+          process.env.INVENTORY_TOKEN,
+        )) as { type: string; path: string }[];
+        dirs.set(
+          dir,
+          files
+            .filter(
+              (f) =>
+                f.type === 'file' &&
+                f.path.startsWith(dir + '/') &&
+                /^[\w./-]{1,250}$/.test(f.path) &&
+                !f.path.includes('..'),
+            )
+            .map((f) => f.path),
+        );
+      } catch {
+        continue;
+      }
+    }
+    const [prefix, suffix, ...rest] = path.split(/X{4,}/);
+    if (!rest.length)
+      t.source_candidates = dirs
+        .get(dir)!
+        .filter((p) => p.startsWith(prefix) && p.endsWith(suffix))
+        .slice(0, 4);
+  }
+}
 export async function changes(builds: Builds) {
   await pooled(Object.values(builds), 3, async (r) => {
+    await sourceHints(r);
     const from = r.last_green && builds[r.last_green]?.revision?.sha,
       to = r.revision?.sha;
     if (from && to && from !== to) {

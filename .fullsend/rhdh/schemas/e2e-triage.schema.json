@@ -164,6 +164,8 @@
             "minLength": 5,
             "maxLength": 100
           },
+          "source_gap": { "type": "string", "minLength": 12, "maxLength": 240 },
+          "comparison_gap": { "type": "string", "minLength": 12, "maxLength": 240 },
           "tests": {
             "type": "array",
             "maxItems": 2000,
